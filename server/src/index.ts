@@ -119,12 +119,16 @@ export default {
 		}
 
 		try {
-			return await createDevRpcHandler(request, {
-				AUTH: env.AUTH,
-				MAILBOX: env.MAILBOX,
-				SYNC: env.SYNC,
-				WS: env.WS,
-			});
+			return await createDevRpcHandler(
+				request,
+				{
+					AUTH: env.AUTH,
+					MAILBOX: env.MAILBOX,
+					SYNC: env.SYNC,
+					WS: env.WS,
+				},
+				env,
+			);
 		} catch (err) {
 			return DelightError.from(err).toResponse();
 		}

@@ -362,6 +362,9 @@ const devSigninHandle: Handle = async ({ event, resolve }) => {
 		// Already registered: mint a sign-in token and trade it for a session — the
 		// exact exchange a clicked magic link performs, minus the email.
 		const token = await auth.createEmailSignInToken(email, meta);
+		// No account for the address (null since auth 1.5): sign-up failed for another reason.
+		if (!token)
+			return DelightError.badRequest('Sign-up failed and the address has no account').toResponse();
 		jwt = (await auth.signInWithEmailToken({ email_signin_token: token.jwt }, meta)).jwt;
 	}
 	return new Response(JSON.stringify({ ok: true, email }), {

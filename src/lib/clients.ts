@@ -54,6 +54,10 @@ export async function createClients(options: {
 		// @delightstack/database). A new IDB name abandons any such index and
 		// resyncs from scratch; the old `delightmail:<org>` database is unused.
 		db_name: `delightmail:v2:${auth.org_id}`,
+		// Cookies are shared by every tab, so name the org on each request: a tab on
+		// another org would otherwise be answered for whichever org the cookie holds.
+		// `pickOrg` in hooks.server.ts reads `Org-ID`.
+		headers: auth.org_id ? { 'Org-ID': auth.org_id } : undefined,
 		fetch,
 		hooks: ws.databaseHooks(),
 		// `thread` and `message` stay in CLIENT search mode: every keystroke and
@@ -76,7 +80,9 @@ export async function createClients(options: {
 	//
 	// Browser-only: connect() runs through a SharedWorker, which does not exist
 	// during SSR (this load is universal).
-	if (browser && auth.org_id) await ws.connect(auth.org_id);
+	// A WebSocket can't send headers, so the org goes in the URL (`?org=`, which
+	// `pickOrg` in hooks.server.ts also reads).
+	if (browser && auth.org_id) await ws.connect(auth.org_id, { query: { org: auth.org_id } });
 
 	await db.init();
 

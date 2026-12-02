@@ -13,12 +13,12 @@
 		"wrangler": "^4.159.0"
 	},
 	"dependencies": {
-		"@delightstack/ai": "^1.1.15",
-		"@delightstack/auth": "^1.4.2",
-		"@delightstack/database": "^3.0.2",
-		"@delightstack/rate-limiter": "^1.0.1",
-		"@delightstack/utilities": "^1.3.0",
-		"@delightstack/websocket": "^2.2.3",
+		"@delightstack/ai": "^1.2.1",
+		"@delightstack/auth": "^1.7.1",
+		"@delightstack/database": "^3.2.0",
+		"@delightstack/rate-limiter": "^1.1.0",
+		"@delightstack/utilities": "^1.4.0",
+		"@delightstack/websocket": "^2.4.0",
 		"mimetext": "^3.0.28",
 		"postal-mime": "^4.2.0",
 		"zod": "^4.6.7"
