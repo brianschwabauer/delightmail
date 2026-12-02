@@ -36,7 +36,7 @@
 		"@delightstack/components": "^2.4.0",
 		"@delightstack/database": "^3.2.0",
 		"@delightstack/editor": "^2.2.0",
-		"@delightstack/images": "^1.2.1",
+		"@delightstack/images": "^1.2.2",
 		"@delightstack/rate-limiter": "^1.1.0",
 		"@delightstack/styles": "^1.4.0",
 		"@delightstack/utilities": "^1.4.0",

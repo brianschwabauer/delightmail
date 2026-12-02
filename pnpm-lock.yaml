@@ -24,8 +24,8 @@ importers:
         specifier: ^2.2.0
         version: 2.2.0(@delightstack/components@2.4.0(@delightstack/styles@1.4.0)(svelte@5.57.3))(svelte@5.57.3)
       '@delightstack/images':
-        specifier: ^1.2.1
-        version: 1.2.1(svelte@5.57.3)
+        specifier: ^1.2.2
+        version: 1.2.2(svelte@5.57.3)
       '@delightstack/rate-limiter':
         specifier: ^1.1.0
         version: 1.1.0
@@ -219,8 +219,8 @@ packages:
       svelte:
         optional: true
 
-  '@delightstack/images@1.2.1':
-    resolution: {integrity: sha512-fjo4QwX90+ObdY/atpbYXq3sbdtdI3SO+PhfV73xRiZ4XCU/SXJ8ACmYeELK1LgyHdBMnF0HslXEx8ezoNG7jw==}
+  '@delightstack/images@1.2.2':
+    resolution: {integrity: sha512-BeLw7AmJT8QfCwtonyIIDwuy2GRNFRCOFvn5jqUjsZUcTuxMwDtg6NYlGz+fG8RQhFS6WNH6/1jSgk1EBFPr8w==}
 
   '@delightstack/rate-limiter@1.1.0':
     resolution: {integrity: sha512-qs610jdLFBLCNhE+SbeLDBjLTMYCt9IRcEzS1Pnhe5AQDjWcCkZ6/NV3M4TaBklCh6tJcj15jvkbyZ2z2/DkZg==}
@@ -1666,7 +1666,7 @@ snapshots:
     optionalDependencies:
       svelte: 5.57.3
 
-  '@delightstack/images@1.2.1(svelte@5.57.3)':
+  '@delightstack/images@1.2.2(svelte@5.57.3)':
     dependencies:
       '@cloudflare/containers': 0.1.1
       '@delightstack/database': 3.2.0(svelte@5.57.3)
