@@ -124,6 +124,16 @@ export function ingestBatch(db: DbLike, batch: NormalizedMessage[]): IngestResul
 			reconcileExistingMessage(db, existing[0], msg);
 			continue;
 		}
+		// Gmail replaces the Message-ID of mail sent through its API, so the
+		// sent copy syncing back never matches the row enqueueSend made. That
+		// row already carries the Gmail id (markSendResult), so match on it.
+		const sent_copy = findByGmailId(db, msg);
+		if (sent_copy) {
+			result.skipped++;
+			adoptProviderMessageId(db, sent_copy, msg);
+			reconcileExistingMessage(db, sent_copy, msg);
+			continue;
+		}
 
 		const participants = collectParticipants(msg);
 		const participant_emails = participants.map((p) => p.email ?? '').filter(Boolean);
@@ -298,6 +308,58 @@ function makeLookups(db: DbLike): ThreadLookups {
  * reappear ~10s after archiving, then vanish again" jank). Local intent wins
  * until the SyncEngine confirms the provider write.
  */
+/** This account's message row with the same Gmail id, if any. */
+function findByGmailId(
+	db: DbLike,
+	msg: NormalizedMessage,
+): { id: string; thread_id: string } | undefined {
+	const gmail_id = msg.provider_ids?.gmail_id;
+	if (typeof gmail_id !== 'string' || !gmail_id) return undefined;
+	// The plain expression matches idx_message_gmail_id (MailboxServer).
+	const rows = db.exec(
+		db.jsonColumnsMovePending?.()
+			? `SELECT id, thread_id FROM message
+			   WHERE COALESCE(json_extract(provider_ids, '$.gmail_id'),
+			                  json_extract(json, '$.provider_ids.gmail_id')) = ? AND account_id = ? LIMIT 1`
+			: `SELECT id, thread_id FROM message
+			   WHERE json_extract(provider_ids, '$.gmail_id') = ? AND account_id = ? LIMIT 1`,
+		gmail_id,
+		msg.account_id,
+	) as Array<{ id: string; thread_id: string }>;
+	return rows[0];
+}
+
+/**
+ * Take the Message-ID the provider actually sent, so replies to this message
+ * (In-Reply-To / References) name the id its recipients saw, and keep the raw
+ * .eml the provider copy brought.
+ */
+function adoptProviderMessageId(
+	db: DbLike,
+	existing: { id: string },
+	msg: NormalizedMessage,
+): void {
+	let cur: { rfc822_message_id?: string; body_keys?: NormalizedMessage['body_keys'] };
+	try {
+		cur = db.get('message', existing.id) as never;
+	} catch {
+		return;
+	}
+	const patch: Record<string, unknown> = {};
+	if (msg.rfc822_message_id && cur.rfc822_message_id !== msg.rfc822_message_id) {
+		patch.rfc822_message_id = msg.rfc822_message_id;
+	}
+	if (msg.body_keys?.raw && !cur.body_keys?.raw) {
+		patch.body_keys = { ...cur.body_keys, raw: msg.body_keys.raw };
+	}
+	if (!Object.keys(patch).length) return;
+	try {
+		db.update('message', existing.id, patch);
+	} catch {
+		/* best-effort: the row still dedupes on its Gmail id */
+	}
+}
+
 /** Local-only folders that Gmail represents as plain archive. */
 const PARKED_FOLDERS = new Set(['snoozed', 'quarantine', 'notifications', 'pitches']);
 
@@ -415,8 +477,10 @@ function updateThreadCounters(
 		thread.folder === 'pitches';
 
 	// A new inbound message promotes a parked thread back to inbox — a reply is
-	// exactly what a snooze is waiting for.
-	const wakes = inbound && wasAsleep && (msg.folder ?? 'inbox') === 'inbox';
+	// exactly what a snooze is waiting for. A thread you started sits in Sent;
+	// the first reply to it belongs in the inbox too, as it does in Gmail.
+	const wakes =
+		inbound && (wasAsleep || thread.folder === 'sent') && (msg.folder ?? 'inbox') === 'inbox';
 	const nextFolder = wakes ? 'inbox' : thread.folder;
 
 	const gmailIds = thread.gmail_thread_ids ?? [];

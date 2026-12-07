@@ -37,6 +37,14 @@ function fakeDb() {
 				const l = Object.values(storeFor('label')).find((r) => r.name === bindings[0]);
 				return l ? [{ id: l.id, provider_map: JSON.stringify(l.provider_map ?? null) }] : [];
 			}
+			if (/json_extract\(provider_ids, '\$\.gmail_id'\) = \? AND account_id = \?/.test(sql)) {
+				const m = Object.values(messages).find(
+					(r) =>
+						(r.provider_ids as { gmail_id?: string })?.gmail_id === bindings[0] &&
+						r.account_id === bindings[1],
+				);
+				return m ? [{ id: m.id, thread_id: m.thread_id }] : [];
+			}
 			if (/json_extract\(provider_ids, '\$\.gmail_thread_id'\)/.test(sql)) {
 				const m = Object.values(messages).find(
 					(r) => (r.provider_ids as { gmail_thread_id?: string })?.gmail_thread_id === bindings[0],
@@ -287,6 +295,68 @@ describe('ingestBatch', () => {
 			]);
 			expect(threads[tid].folder, `waking from ${parked}`).toBe('inbox');
 		}
+	});
+
+	it('moves a thread you started out of Sent when a reply lands in the inbox', () => {
+		const { db, threads } = fakeDb();
+		ingestBatch(db, [
+			msg({
+				rfc822_message_id: '<s1@x>',
+				gmail_thread_id: 'T1',
+				provider_ids: { gmail_thread_id: 'T1' },
+				is_outbound: true,
+				folder: 'sent',
+			}),
+		]);
+		const tid = Object.keys(threads)[0];
+		expect(threads[tid].folder).toBe('sent');
+		ingestBatch(db, [
+			msg({
+				rfc822_message_id: '<s2@x>',
+				gmail_thread_id: 'T1',
+				provider_ids: { gmail_thread_id: 'T1' },
+				folder: 'inbox',
+				date: 1_000_500,
+			}),
+		]);
+		expect(threads[tid].folder).toBe('inbox');
+	});
+
+	it('matches a sent copy whose Message-ID Gmail rewrote by its Gmail id (no duplicate row)', () => {
+		const { db, threads, messages } = fakeDb();
+		// The row enqueueSend made: our own Message-ID, the Gmail id from markSendResult.
+		const t = db.create('thread', { subject: 'Plan', folder: 'inbox', message_count: 1 });
+		const local = db.create('message', {
+			thread_id: t.id,
+			account_id: 'acc-1',
+			rfc822_message_id: '<uuid@me.com>',
+			provider_ids: { gmail_id: 'G1', gmail_thread_id: 'T1' },
+			body_keys: { html: 'org/msg/a/body.html', text: 'org/msg/a/body.txt' },
+			is_outbound: true,
+			folder: 'sent',
+			send_status: 'sent',
+		});
+		const res = ingestBatch(db, [
+			msg({
+				rfc822_message_id: '<CAgmail@mail.gmail.com>',
+				account_id: 'acc-1',
+				gmail_thread_id: 'T1',
+				provider_ids: { gmail_id: 'G1', gmail_thread_id: 'T1' },
+				body_keys: { raw: 'org/msg/b/raw.eml', html: 'org/msg/b/body.html' },
+				is_outbound: true,
+				folder: 'sent',
+			}),
+		]);
+		expect(res.ingested).toBe(0);
+		expect(Object.keys(messages)).toHaveLength(1);
+		expect(threads[String(t.id)].message_count).toBe(1);
+		const kept = messages[String(local.id)];
+		expect(kept.rfc822_message_id).toBe('<CAgmail@mail.gmail.com>');
+		expect(kept.body_keys).toEqual({
+			html: 'org/msg/a/body.html',
+			text: 'org/msg/a/body.txt',
+			raw: 'org/msg/b/raw.eml',
+		});
 	});
 
 	it('does not wake a parked thread for a message that itself lands outside the inbox', () => {

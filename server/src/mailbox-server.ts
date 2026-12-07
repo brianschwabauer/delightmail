@@ -401,12 +401,14 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 			this.#settingsJunkPending() ||
 			this.#searchMigrationPending() ||
 			this.#retiredSearchTables().length > 0 ||
-			this.#previewBackfillPending();
+			this.#previewBackfillPending() ||
+			this.#sentDuplicatesPending();
 		while (pending() && Date.now() - started < 8_000 && iterations++ < 5) {
 			if (this.#settingsJunkPending()) await this.#deleteSettingsJunkChunk();
 			else if (this.#searchMigrationPending()) await super.alarm();
 			else if (this.#retiredSearchTables().length > 0) this.#dropRetiredSearchChunk();
-			else this.#backfillPreviewChunk();
+			else if (this.#previewBackfillPending()) this.#backfillPreviewChunk();
+			else this.#mergeSentDuplicatesChunk();
 			await new Promise((resolve) => setTimeout(resolve, 1));
 		}
 		return { pending: pending() };
@@ -490,6 +492,90 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 			`UPDATE message SET preview = substr(text_excerpt, 1, ${PREVIEW_CHARS})
 			 WHERE id IN (SELECT id FROM message WHERE ${PREVIEW_MISSING} LIMIT ${PREVIEW_BACKFILL_BATCH})`,
 		);
+	}
+
+	/** Set once no duplicate sent copies are left (ingest stops new ones). */
+	#sent_duplicates_merged = false;
+
+	/**
+	 * Pairs of rows for one sent message: the row enqueueSend made (it has a
+	 * send_status) and the copy Gmail synced back under the Message-ID Gmail
+	 * rewrote it to. They share the Gmail id. Before ingest matched on that id,
+	 * every message sent from here showed twice in its thread.
+	 */
+	#sentDuplicatePairs(limit: number): Array<{
+		keep_id: string;
+		drop_id: string;
+		drop_thread_id: string;
+		drop_rfc822: string | null;
+		drop_raw: string | null;
+	}> {
+		return this.exec(
+			`SELECT a.id AS keep_id, b.id AS drop_id, b.thread_id AS drop_thread_id,
+			        b.rfc822_message_id AS drop_rfc822,
+			        json_extract(b.body_keys, '$.raw') AS drop_raw
+			 FROM message a
+			 JOIN message b
+			   ON json_extract(b.provider_ids, '$.gmail_id') = json_extract(a.provider_ids, '$.gmail_id')
+			  AND b.account_id = a.account_id
+			  AND b.id != a.id
+			 WHERE a.send_status IS NOT NULL
+			   AND json_extract(a.provider_ids, '$.gmail_id') IS NOT NULL
+			   AND b.send_status IS NULL
+			 LIMIT ${limit}`,
+		) as never;
+	}
+
+	#sentDuplicatesPending(): boolean {
+		// Raw lookups on provider_ids need the v3 column move to be finished.
+		if (this.#sent_duplicates_merged || this.jsonColumnsMovePending()) return false;
+		this.#sent_duplicates_merged = this.#sentDuplicatePairs(1).length === 0;
+		return !this.#sent_duplicates_merged;
+	}
+
+	/**
+	 * Fold one chunk of synced-back sent copies into the rows sent from here:
+	 * the kept row takes Gmail's Message-ID (what recipients' replies point at)
+	 * and the raw .eml, the copy and its attachment rows go, and the copy's
+	 * thread loses the message it over-counted (an emptied thread goes too).
+	 */
+	#mergeSentDuplicatesChunk(): void {
+		const pairs = this.#sentDuplicatePairs(25);
+		if (!pairs.length) return;
+		console.log(`[MailboxServer] merging ${pairs.length} duplicate sent copies`);
+		for (const pair of pairs) {
+			try {
+				const keep = this.get('message', pair.keep_id) as Message & {
+					body_keys?: { raw?: string; html?: string; text?: string };
+				};
+				const patch: Record<string, unknown> = {};
+				if (pair.drop_rfc822) patch.rfc822_message_id = pair.drop_rfc822;
+				if (pair.drop_raw && !keep.body_keys?.raw) {
+					patch.body_keys = { ...keep.body_keys, raw: pair.drop_raw };
+				}
+				const attachments = this.exec(
+					`SELECT id FROM attachment WHERE message_id = ?`,
+					pair.drop_id,
+				) as Array<{ id: string }>;
+				// The copy goes first: rfc822_message_id is meant to be unique.
+				this.transaction([
+					...attachments.map((a) => ({ delete: { type: 'attachment', id: a.id } })),
+					{ delete: { type: 'message', id: pair.drop_id } },
+				] as never);
+				if (Object.keys(patch).length) this.update('message', pair.keep_id, patch as never);
+				// Only the count: #recountThread would also re-derive the folder,
+				// and this cleanup must not move anyone's threads.
+				const left = this.exec(
+					`SELECT COUNT(*) AS n FROM message WHERE thread_id = ?`,
+					pair.drop_thread_id,
+				) as Array<{ n: number }>;
+				const n = left[0]?.n ?? 0;
+				if (n === 0) this.delete('thread', pair.drop_thread_id);
+				else this.update('thread', pair.drop_thread_id, { message_count: n } as never);
+			} catch (err) {
+				console.error('[MailboxServer] merging a duplicate sent copy failed:', err);
+			}
+		}
 	}
 
 	/** Delete one chunk of duplicate settings rows, after `main` holds their values. */

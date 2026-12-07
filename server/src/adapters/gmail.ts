@@ -246,8 +246,10 @@ export function gmailLabelsToState(labelIds: string[] = []): {
 	if (set.has('TRASH')) folder = 'trash';
 	else if (set.has('SPAM')) folder = 'spam';
 	else if (set.has('DRAFT')) folder = 'drafts';
-	else if (set.has('SENT')) folder = 'sent';
+	// INBOX before SENT: mail you sent that also sits in the inbox (a note to
+	// yourself, a reply Gmail kept in an inbox thread) shows in the inbox.
 	else if (set.has('INBOX')) folder = 'inbox';
+	else if (set.has('SENT')) folder = 'sent';
 	return {
 		folder,
 		is_read: !set.has('UNREAD'),
