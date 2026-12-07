@@ -24,6 +24,7 @@
 		toast,
 	} from "@delightstack/components";
 	import type { InputOption } from "@delightstack/components";
+	import { ripple } from "@delightstack/utilities";
 	import Icon from "./Icon.svelte";
 	import type { MailDatabaseClient } from "#lib/clients.ts";
 	import type { Address, Identity } from "#lib/schema.ts";
@@ -42,6 +43,7 @@
 	import type { Template } from "#lib/schema.ts";
 	import { useMailboxes } from "#lib/mail/mailboxes.svelte.ts";
 	import type { Mailbox } from "#lib/clients.ts";
+	import { dismissDraft, noteSettling, rememberDraft } from "#lib/mail/draft-memory.svelte.ts";
 
 	export interface ComposeInit {
 		/** What started this compose — sets the title. Omitted = a new message. */
@@ -52,6 +54,9 @@
 		subject?: string;
 		bodyDoc?: unknown;
 		identity_id?: string;
+		/** Resume from this address when no `identity_id` is known (a saved draft
+		 *  remembers the address it was written as, not the identity row). */
+		identity_email?: string;
 		in_reply_to?: string;
 		references?: string[];
 		thread_id?: string;
@@ -66,9 +71,39 @@
 	interface Props {
 		db: MailDatabaseClient;
 		init: ComposeInit;
+		/** The composer is done (sent, discarded, closed, popped out): unmount it.
+		 *  Unmounting saves whatever wasn't saved yet. */
 		onClose: () => void;
+		/** `modal`: a dialog over the mail. `inline`: a card in the reading pane,
+		 *  under the conversation it answers (or filling it, for a new message). */
+		variant?: "modal" | "inline";
+		/** Inline only: take the keyboard on mount. A draft that's just there
+		 *  when you open the thread doesn't; pressing r does. */
+		autofocus?: boolean;
+		/** Inline only: this reader is the one on screen (presence goes out only then). */
+		active?: boolean;
+		/** Inline only: say so when closing leaves the message in Drafts. */
+		announceSave?: boolean;
 	}
-	const { db, init, onClose }: Props = $props();
+	const {
+		db,
+		init: init_prop,
+		onClose,
+		variant = "modal",
+		autofocus = true,
+		active = true,
+		announceSave = false,
+	}: Props = $props();
+	// A composer is one message: what it started from is read once. (Read
+	// through the prop, a parent that has already dropped its init would make
+	// the closing save throw while this component tears down.)
+	// svelte-ignore state_referenced_locally
+	const init = init_prop;
+	// svelte-ignore state_referenced_locally
+	const inline = variant === "inline";
+	/** Unique per instance: a reader can hold two composers (its shown and staged
+	 *  slots) next to the modal, and the field ids must not collide. */
+	const uid = $props.id();
 
 	// The Modal is open for the lifetime of this component (it only mounts while a
 	// draft is being composed). Closing it — Escape, backdrop, or the ✕ — resolves
@@ -156,10 +191,17 @@
 			/* storage blocked — the default still applies next time */
 		}
 	}
-	let identityId = $state(init.identity_id ?? lastUsedIdentity() ?? "");
+	let identityId = $state(
+		init.identity_id ?? (init.identity_email ? undefined : lastUsedIdentity()) ?? "",
+	);
 	// is_default is only on the full rows: once they land, settle on the default
 	// unless a valid identity was handed in, remembered, or picked meanwhile.
 	void identity_rows_ready.then(() => {
+		if (!identityId && init.identity_email) {
+			const email = init.identity_email.toLowerCase();
+			const match = identity_rows.find((i) => i.email?.toLowerCase() === email);
+			if (match) identityId = String(match.id);
+		}
 		const pick = resolveComposeIdentity(
 			identity_rows.map((i) => ({
 				id: String(i.id),
@@ -172,6 +214,11 @@
 		if (pick) identityId = pick.id;
 	});
 	let showCc = $state((init.cc?.length ?? 0) > 0);
+	// Inline, a reply arrives addressed: its header folds into one "To …" line
+	// you can open. Everything else (a forward, a new message) starts open.
+	let fieldsOpen = $state(!inline || !init.kind || !(init.to?.length ?? 0));
+	/** An inline reply's subject is the thread's; only a new message asks for one. */
+	const showSubject = !inline || !init.kind;
 	let showBcc = $state((init.bcc?.length ?? 0) > 0);
 	// Recipients are held as the delightstack <Input multiple> value: a string[]
 	// of chips. Each chip is the email address (a picked contact stores its email;
@@ -188,7 +235,9 @@
 	);
 	// Reopens compose after an undone send. Read at init: the context belongs to
 	// the mail layout, which outlives this component.
-	const composer = getContext<{ open: (init: ComposeInit) => void } | undefined>("mail:compose");
+	const composer = getContext<
+		{ open: (init: ComposeInit, opts?: { modal?: boolean }) => void } | undefined
+	>("mail:compose");
 	let fileInput = $state<HTMLInputElement>();
 	let overlayEl = $state<HTMLElement>();
 
@@ -229,9 +278,9 @@
 	const fromMailbox = $derived<Mailbox>(
 		identityMailbox.get(String(fromIdentity?.id)) ?? mailboxes.personal,
 	);
-	// --- collisions: two teammates answering the same customer ---
-	// A reply in a team conversation tells teammates you're writing, shows who else
-	// is, and stops a send that hasn't seen mail that arrived while you wrote.
+	// --- collisions: new mail while you write; two teammates answering at once ---
+	// A reply stops a send that hasn't seen mail that arrived while you wrote. In a
+	// team conversation it also tells teammates you're writing and shows who else is.
 	// svelte-ignore state_referenced_locally
 	const replyMailbox = init.thread_id ? mailboxes.forThread(init.thread_id) : undefined;
 	// svelte-ignore state_referenced_locally
@@ -239,8 +288,10 @@
 	const alsoReplying = $derived(
 		mailboxes.presenceOn(replyMailbox, replyThread).filter((p) => p.state === "replying"),
 	);
-	const threadNow = replyThread
-		? replyMailbox!.db.list("thread", { where: { id: { in: [replyThread] } }, limit: 1 })
+	// svelte-ignore state_referenced_locally
+	const answering = init.kind && init.thread_id ? init.thread_id : undefined;
+	const threadNow = answering
+		? replyMailbox!.db.list("thread", { where: { id: { in: [answering] } }, limit: 1 })
 		: undefined;
 	/** The conversation's latest message when compose opened (set on first answer). */
 	let seenUntil = $state<number | null>(null);
@@ -253,14 +304,12 @@
 	);
 	/** Set by the first Send after new mail arrived: the second one sends. */
 	let sendAnyway = $state(false);
-	onMount(() => {
-		if (!replyThread) return;
+	$effect(() => {
+		if (!replyThread || !active) return;
 		mailboxes.setReplying(replyMailbox, replyThread);
-		return () => {
-			mailboxes.setReplying(replyMailbox, null);
-			threadNow?.destroy();
-		};
+		return () => mailboxes.setReplying(replyMailbox, null);
 	});
+	onDestroy(() => threadNow?.destroy());
 
 	/** Where the autosaved draft lives. Switching From to another mailbox's
 	 *  address moves the draft there. */
@@ -335,6 +384,15 @@
 						cc: showCc ? toAddresses(cc) : [],
 						subject,
 						doc: withQuoteDoc(currentDoc(), quote),
+						// A reply's draft is saved into the conversation it answers
+						// (only within that conversation's mailbox).
+						...(answering && mb === replyMailbox
+							? {
+									thread_id: answering,
+									in_reply_to: init.in_reply_to,
+									references: init.references,
+								}
+							: {}),
 					}),
 				});
 				if (!res.ok) throw new Error("draft save failed");
@@ -350,23 +408,44 @@
 		init.draft_id,
 	);
 
+	/** The field element for one of this composer's rows. */
+	function fieldEl(name: Field | "subject"): HTMLInputElement | null {
+		return overlayEl?.querySelector<HTMLInputElement>(`#${CSS.escape(`${uid}-${name}`)}`) ?? null;
+	}
+
+	/** Put the cursor where writing starts: the first empty field — To, then
+	 *  Subject — else the body (the top of a fresh reply, so you type above the
+	 *  quote; the end of a draft you're coming back to). */
+	export function focusStart(): void {
+		if (!to.length) {
+			fieldsOpen = true;
+			void tick().then(() => fieldEl("to")?.focus());
+		} else if (showSubject && !subject.trim()) fieldEl("subject")?.focus();
+		else editor.focus(init.draft_id ? "end" : "start");
+		if (inline) overlayEl?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+	}
+
 	onMount(() => {
-		// delightstack's Modal leaves its icon-only ✕ unnamed and its title without
-		// the id the dialog's aria-labelledby points at — patch both until it does.
-		const modal = overlayEl?.closest(".modal");
-		modal?.querySelector("header .close button")?.setAttribute("aria-label", "Close");
-		const labelled_by = modal?.getAttribute("aria-labelledby");
-		if (labelled_by) modal?.querySelector("header h2")?.setAttribute("id", labelled_by);
-		// Land the cursor in the first empty field the moment compose opens — To,
-		// then Subject, else the top of the body (a reply arrives addressed, so you
-		// start typing above the quote). Focus inside the overlay also lets Esc
-		// reach its own handler (fixing "n then Esc doesn't close it").
-		void tick().then(() => {
-			if (!to.length) overlayEl?.querySelector<HTMLInputElement>("#to")?.focus();
-			else if (!subject.trim())
-				overlayEl?.querySelector<HTMLInputElement>("#subject")?.focus();
-			else editor.focus("start");
-		});
+		if (!inline) {
+			// delightstack's Modal leaves its icon-only ✕ unnamed and its title without
+			// the id the dialog's aria-labelledby points at — patch both until it does.
+			const modal = overlayEl?.closest(".modal");
+			modal?.querySelector("header .close button")?.setAttribute("aria-label", "Close");
+			const labelled_by = modal?.getAttribute("aria-labelledby");
+			if (labelled_by) modal?.querySelector("header h2")?.setAttribute("id", labelled_by);
+		}
+		// A draft reopened as it was saved isn't a change. Once the editor has
+		// settled its doc, that state counts as saved.
+		if (init.draft_id) {
+			void tick().then(() => {
+				last_seen_sig = currentSig();
+				saver.markSaved(last_seen_sig);
+			});
+		}
+		// Focus inside the overlay also lets Esc reach its own handler (fixing "n
+		// then Esc doesn't close it"). Inline, only when asked: a draft that's simply
+		// there when you open its thread must not steal the keyboard.
+		if (!inline || autofocus) void tick().then(focusStart);
 		// The tab going away is a way out of the composer too — flush the draft
 		// (the request is keepalive, so it survives the unload).
 		const onHidden = () => {
@@ -379,6 +458,19 @@
 			document.removeEventListener("visibilitychange", onHidden);
 			clearTimeout(idle_timer);
 			clearTimeout(max_wait_timer);
+			// Every way out that isn't a send, a discard or a pop-out — Escape, ✕,
+			// leaving the thread — keeps what was written. Snapshot the doc (the
+			// editor goes next), save it, and let the reader know it's coming.
+			if (!sent && !sending && !handedOff) {
+				frozen_doc = $state.snapshot(editor.doc);
+				const had_content = hasContent();
+				const saving = saver.flush().then(() => {
+					const id = saver.draftId;
+					if (id) rememberDraft(id, snapshotInit());
+					if (announceSave && had_content && id) toast("Saved to Drafts.");
+				});
+				if (answering) noteSettling(answering, saving);
+			}
 			editor.destroy();
 		};
 	});
@@ -395,7 +487,7 @@
 		clearTimeout(max_wait_timer);
 		idle_timer = undefined;
 		max_wait_timer = undefined;
-		if (sent || sending || !fromIdentity) return;
+		if (sent || sending || handedOff || !fromIdentity) return;
 		void saver.tick();
 	}
 	$effect(() => {
@@ -411,26 +503,74 @@
 	// retry on a slow cadence so it isn't stuck until the next keystroke.
 	$effect(() => {
 		const retry = setInterval(() => {
-			if (sent || sending || !fromIdentity) return;
+			if (sent || sending || handedOff || !fromIdentity) return;
 			void saver.tick();
 		}, 15000);
 		return () => clearInterval(retry);
 	});
 
 	function flushDraft(): void {
-		if (sent || sending) return;
+		if (sent || sending || handedOff) return;
 		void saver.flush();
 	}
-	/** Every way out of the composer (Escape, backdrop, ✕) lands here: snapshot
-	 *  the doc, persist it, then unmount. */
+	/** Every way out of the modal (Escape, backdrop, ✕) lands here. Unmounting
+	 *  saves the draft. */
 	function close(): void {
 		clearTimeout(idle_timer);
 		clearTimeout(max_wait_timer);
-		if (!sent && !sending) {
-			frozen_doc = editor.doc;
-			void saver.flush();
-		}
 		onClose();
+	}
+
+	/** Set when the draft leaves this composer some other way than a send: it
+	 *  was discarded, or handed to the modal. No more saves from here. */
+	let handedOff = false;
+
+	/** Everything needed to pick this message up again somewhere else. */
+	function snapshotInit(): ComposeInit {
+		return {
+			kind: init.kind,
+			to: toAddresses(to),
+			cc: toAddresses(cc),
+			bcc: toAddresses(bcc),
+			subject,
+			bodyDoc: withQuoteDoc($state.snapshot(currentDoc()), quote),
+			identity_id: fromIdentity ? String(fromIdentity.id) : init.identity_id,
+			in_reply_to: init.in_reply_to,
+			references: init.references,
+			thread_id: init.thread_id,
+			draft_id: saver.draftId,
+			draft_org: (draftMailbox ?? fromMailbox).org_id,
+			attachments: attachments
+				.filter((a) => a.r2_key)
+				.map(({ filename, size, mime_type, r2_key }) => ({ filename, size, mime_type, r2_key })),
+		};
+	}
+
+	/** Throw the message away: delete its draft and close. */
+	export function discard(): void {
+		handedOff = true;
+		clearTimeout(idle_timer);
+		clearTimeout(max_wait_timer);
+		const known = saver.draftId;
+		if (known) dismissDraft(known);
+		void saver.discardAfterSend().then(() => {
+			const id = saver.draftId;
+			if (id) dismissDraft(id);
+		});
+		onClose();
+	}
+
+	/** Move the message into the full compose dialog, for when it gets long. The
+	 *  draft is saved first, so the dialog edits the same row. */
+	async function popOut(): Promise<void> {
+		if (!composer) return;
+		clearTimeout(idle_timer);
+		clearTimeout(max_wait_timer);
+		await saver.flush();
+		handedOff = true;
+		const snapshot = snapshotInit();
+		onClose();
+		composer.open(snapshot, { modal: true });
 	}
 
 	// Signature preview: shown below the body, swapped when the identity
@@ -630,7 +770,8 @@
 	/** The recipient field an event came from, or null if it came from anywhere else. */
 	function recipientField(target: EventTarget | null): Field | null {
 		const id = (target as HTMLElement | null)?.id;
-		return id === "to" || id === "cc" || id === "bcc" ? id : null;
+		for (const f of ["to", "cc", "bcc"] as const) if (id === `${uid}-${f}`) return f;
+		return null;
 	}
 	/** The <Input> opens its panel on focus but only asks `onfilter` for options
 	 *  on an `input` event — so a freshly focused, empty field shows "No results".
@@ -653,14 +794,13 @@
 	 *  honest — chip changes have to resync it, after Svelte has flushed the clear. */
 	function syncDraft(field: Field): void {
 		void tick().then(() => {
-			drafts[field] =
-				overlayEl?.querySelector<HTMLInputElement>(`#${field}`)?.value ?? "";
+			drafts[field] = fieldEl(field)?.value ?? "";
 		});
 	}
 	/** Commit the field's uncommitted text as a chip if it's a real address.
 	 *  Returns whether it did — Enter uses that to decide who owns the keystroke. */
 	function commitTypedAddress(field: Field): boolean {
-		const el = overlayEl?.querySelector<HTMLInputElement>(`#${field}`);
+		const el = fieldEl(field);
 		const addr = parseAddress(el?.value ?? "");
 		if (!addr?.email || !isSendableEmail(addr.email)) return false;
 		const key = addr.email.toLowerCase();
@@ -917,6 +1057,9 @@
 					in_reply_to: init.in_reply_to,
 					references: init.references,
 					thread_id: init.thread_id,
+					// What an undone send reopens with: the doc as written, so the
+					// signature isn't merged in a second time.
+					draft_doc: withQuoteDoc($state.snapshot(editor.doc), quote),
 					attachments: attachments
 						.filter((a) => a.r2_key)
 						.map((a) => ({
@@ -939,7 +1082,13 @@
 			// The sent message supersedes the draft — stop autosaving and drop it,
 			// waiting for any in-flight save first so it can't re-create an orphan.
 			sent = true;
-			void saver.discardAfterSend();
+			// Its row lingers until the delete syncs; the reader must not reopen it.
+			const known = saver.draftId;
+			if (known) dismissDraft(known);
+			void saver.discardAfterSend().then(() => {
+				const id = saver.draftId;
+				if (id) dismissDraft(id);
+			});
 			rememberIdentity(String(fromIdentity.id));
 
 			// A REAL undo button for the whole undo window (the server holds the
@@ -1066,11 +1215,38 @@
 			e.preventDefault();
 			cycleIdentity();
 		}
-		// Escape is deliberately NOT handled here — the Modal owns it, so pressing
-		// Escape closes only the compose dialog, never the mail behind it.
+		// Inline, Escape steps out of the composer (the draft stays, and so does
+		// the thread) — and must not reach the page, where it would close the reader.
+		// In the modal it is deliberately NOT handled here — the Modal owns it, so
+		// pressing Escape closes only the compose dialog, never the mail behind it.
+		else if (inline && e.key === "Escape") {
+			e.stopPropagation();
+			// An open editor menu (slash, block settings) takes this Escape itself.
+			const menu = document.querySelector(
+				"body > .slash-menu, body > .menu-wrap, body > .floating, body > .settings",
+			);
+			if (menu) return;
+			e.preventDefault();
+			(document.activeElement as HTMLElement | null)?.blur();
+		}
 		// Ctrl/Cmd+Enter (send) lives in onKeydownCapture so the editor can't
 		// insert a newline before we act.
 	}
+	// --- inline header: a reply's recipients folded into one line ---
+	function chipName(chip: string): string {
+		const a = parseAddress(chip);
+		const email = (a?.email ?? chip).toLowerCase();
+		return a?.name ?? nameByEmail.get(email) ?? a?.email ?? chip;
+	}
+	const recipientSummary = $derived(
+		[
+			to.map(chipName).join(", "),
+			showCc && cc.length ? `cc ${cc.map(chipName).join(", ")}` : "",
+			showBcc && bcc.length ? `bcc ${bcc.map(chipName).join(", ")}` : "",
+		]
+			.filter(Boolean)
+			.join(" · "),
+	);
 </script>
 
 <!-- One recipient row (To / Cc / Bcc). `isTo` renders the always-present To row
@@ -1092,290 +1268,351 @@
 	</span>
 {/snippet}
 
-<!-- `.compose-host` scopes the no-animation CSS override to this modal only, so
-     the dialog and its backdrop appear instantly (snappy) instead of animating. -->
-<div class="compose-host">
-	<Modal
-		bind:open
-		onclose={close}
-		class="compose-modal"
-		{title}
-		width="640px"
-	>
-		<!-- svelte-ignore a11y_no_static_element_interactions -->
-		<div
-			class="compose"
-			bind:this={overlayEl}
-			onkeydowncapture={onKeydownCapture}
-			onkeydown={onKeydown}
-			oninput={onFieldInput}
-			onfocusin={onFieldFocus}
-			ondragover={(e) => e.preventDefault()}
-			ondrop={onDrop}
-		>
-			<div class="fields">
-				<!-- Every header row is the same quiet shape: a muted label column and a
-				     borderless field, separated by hairlines — one form, not three
-				     different controls. From is a text button (a chevron marks it as
-				     switchable only when there is something to switch to). -->
-				<div class="row">
-					<span class="rowlabel" id="from-label">From</span>
-					{#if (identities.items as Identity[]).length > 1}
-						<!-- A real dropdown (Button's `menu` Popover sits on the popover layer,
-						     above the modal). Ctrl+J still cycles without opening it. -->
-						<span class="identity-wrap">
-							<Button
-								size="1"
-								transparent
-								show_chevron
-								tooltip="Switch identity (Ctrl+J)"
-								aria-labelledby="from-label"
-								popover_placement="bottom-start"
-								popover_close_on_inside_click
-							>
-								{fromIdentity?.email ?? "No identity"}
-								{#snippet menu()}
-									<List>
-										{#each identities.items as Identity[] as i (i.id)}
-											<ListItem
-												active={String(i.id) === identityId}
-												onclick={() => (identityId = String(i.id))}
-											>
-												<span class="identity-opt">
-													<span>{i.email}</span>
-													{#if identityMailbox.get(String(i.id))?.kind === "team"}<span
-															class="identity-name"
-															>{identityMailbox.get(String(i.id))?.name}</span
-														>{:else if identityRow(i.id)?.name}<span class="identity-name"
-															>{identityRow(i.id)?.name}</span
-														>{/if}
-												</span>
-											</ListItem>
-										{/each}
-									</List>
-								{/snippet}
-							</Button>
-						</span>
-					{:else}
-						<span class="identity" aria-labelledby="from-label">
-							{fromIdentity?.email ?? "No identity"}
-						</span>
-					{/if}
-				</div>
-				{#if alsoReplying.length || newSinceOpen}
-					<!-- Shown only while it matters: someone else is answering too, or the
-					     customer wrote again after you started. -->
-					<div class="collision" role="status">
-						{#if newSinceOpen}
-							A new message arrived in this conversation while you were writing.
-							{sendAnyway ? "Send again to send anyway." : ""}
-						{:else}
-							{alsoReplying.map((p) => p.user_name).join(", ")}
-							{alsoReplying.length > 1 ? "are" : "is"} replying to this too.
-						{/if}
-					</div>
-				{/if}
-
-				<!-- To is always visible; Cc/Bcc slide open (delightstack <Expand>) when
-				     toggled instead of snapping in. Each is a delightstack <Input> in
-				     chips + autocomplete mode: it owns chip add/remove, the suggestion
-				     panel, and keyboard nav; `contactOptions` feeds it and `contactOption`
-				     renders each row with an avatar. -->
-				<div class="row">
-					<label for="to">To</label>
-					<div class="field">
-						<!-- onblur: leaving the field commits a complete address you typed but
-						     never picked, so it can't be lost on the way to Subject or Send.
-						     (Clicking a suggestion doesn't blur the field — the panel swallows
-						     the pointerdown — so this can't race with a pick.) -->
-						<Input
-							id="to"
-							multiple
-							bind:value={to}
-							onfilter={contactOptions}
-							option={contactOption}
-							onblur={() => commitTypedAddress("to")}
-							onchange={() => syncDraft("to")}
-							placeholder="recipient@example.com"
-						/>
-					</div>
-					<!-- Convenience toggles (also Ctrl+Shift+C / Ctrl+Shift+B): kept out of
-					     the Tab sequence so Tab flows To → Subject → body directly. -->
-					{#if !showCc || !showBcc}
-						<span class="toggles">
-							{#if !showCc}<button
-									type="button"
-									class="toggle"
-									tabindex={-1}
-									onclick={() => (showCc = true)}>Cc</button
-								>{/if}
-							{#if !showBcc}<button
-									type="button"
-									class="toggle"
-									tabindex={-1}
-									onclick={() => (showBcc = true)}>Bcc</button
-								>{/if}
-						</span>
-					{/if}
-				</div>
-				<Expand show={showCc}>
-					<div class="row">
-						<label for="cc">Cc</label>
-						<div class="field">
-							<Input
-								id="cc"
-								multiple
-								bind:value={cc}
-								onfilter={contactOptions}
-								option={contactOption}
-								onblur={() => commitTypedAddress("cc")}
-								onchange={() => syncDraft("cc")}
-								placeholder="Add people to copy"
-							/>
-						</div>
-					</div>
-				</Expand>
-				<Expand show={showBcc}>
-					<div class="row">
-						<label for="bcc">Bcc</label>
-						<div class="field">
-							<Input
-								id="bcc"
-								multiple
-								bind:value={bcc}
-								onfilter={contactOptions}
-								option={contactOption}
-								onblur={() => commitTypedAddress("bcc")}
-								onchange={() => syncDraft("bcc")}
-								placeholder="Add people to copy privately"
-							/>
-						</div>
-					</div>
-				</Expand>
-
-				<div class="row">
-					<label for="subject">Subject</label>
-					<input
-						id="subject"
-						class="subject"
-						bind:value={subject}
-						placeholder="Subject"
-					/>
-				</div>
-			</div>
-
-			<div class="body">
-				<EditorView {editor} />
-				{#if signaturePreview}
-					<div class="signature" aria-label="Signature">
-						<div class="sig-marker">--</div>
-						<pre>{signaturePreview}</pre>
-					</div>
-				{/if}
-				{#if quote}
-					<button
-						class="quote-toggle"
-						onclick={() => (quoteOpen = !quoteOpen)}
-						aria-expanded={quoteOpen}
-						aria-label={quoteOpen ? "Hide quoted text" : "Show quoted text"}
-						title={quoteOpen ? "Hide quoted text" : "Show quoted text"}
-						>•••</button
+<!-- The header rows: From, To, Cc, Bcc, Subject. Every row is the same quiet
+     shape: a muted label column and a borderless field, separated by hairlines —
+     one form, not different controls. From is a text button (a chevron marks it
+     as switchable only when there is something to switch to). -->
+{#snippet fields()}
+	<div class="fields">
+		<div class="row">
+			<span class="rowlabel" id="{uid}-from-label">From</span>
+			{#if (identities.items as Identity[]).length > 1}
+				<!-- A real dropdown (Button's `menu` Popover sits on the popover layer,
+				     above the modal). Ctrl+J still cycles without opening it. -->
+				<span class="identity-wrap">
+					<Button
+						size="1"
+						transparent
+						show_chevron
+						tooltip="Switch identity (Ctrl+J)"
+						aria-labelledby="{uid}-from-label"
+						popover_placement="bottom-start"
+						popover_close_on_inside_click
 					>
-					<Expand show={quoteOpen}>
-						<div class="quoted">{@html quoteHtml}</div>
-					</Expand>
-				{/if}
-			</div>
-
-			{#if attachments.length}
-				<div class="attachments">
-					{#each attachments as a (a.id)}
-						<span class="att-chip" class:uploading={a.uploading}>
-							<Icon name="paperclip" size={13} />
-							{a.filename} <span class="att-size">{fmtSize(a.size)}</span>
-							{#if a.uploading}<span class="att-status">uploading…</span>{/if}
-							<button
-								onclick={() => removeAttachment(a.id)}
-								aria-label="Remove attachment"
-								><Icon name="x" size={13} /></button
-							>
-						</span>
-					{/each}
-				</div>
+						{fromIdentity?.email ?? "No identity"}
+						{#snippet menu()}
+							<List>
+								{#each identities.items as Identity[] as i (i.id)}
+									<ListItem
+										active={String(i.id) === identityId}
+										onclick={() => (identityId = String(i.id))}
+									>
+										<span class="identity-opt">
+											<span>{i.email}</span>
+											{#if identityMailbox.get(String(i.id))?.kind === "team"}<span
+													class="identity-name"
+													>{identityMailbox.get(String(i.id))?.name}</span
+												>{:else if identityRow(i.id)?.name}<span class="identity-name"
+													>{identityRow(i.id)?.name}</span
+												>{/if}
+										</span>
+									</ListItem>
+								{/each}
+							</List>
+						{/snippet}
+					</Button>
+				</span>
+			{:else}
+				<span class="identity" aria-labelledby="{uid}-from-label">
+					{fromIdentity?.email ?? "No identity"}
+				</span>
 			{/if}
 		</div>
 
-		<!-- Actions live in the title bar; the shortcuts are on their tooltips
-		     (Esc-to-close needs no signpost). No footer. -->
-		{#snippet header_end()}
-			<div class="actions">
-				<input
-					bind:this={fileInput}
-					type="file"
+		<!-- To is always visible; Cc/Bcc slide open (delightstack <Expand>) when
+		     toggled instead of snapping in. Each is a delightstack <Input> in
+		     chips + autocomplete mode: it owns chip add/remove, the suggestion
+		     panel, and keyboard nav; `contactOptions` feeds it and `contactOption`
+		     renders each row with an avatar. -->
+		<div class="row">
+			<label for="{uid}-to">To</label>
+			<div class="field">
+				<!-- onblur: leaving the field commits a complete address you typed but
+				     never picked, so it can't be lost on the way to Subject or Send.
+				     (Clicking a suggestion doesn't blur the field — the panel swallows
+				     the pointerdown — so this can't race with a pick.) -->
+				<Input
+					id="{uid}-to"
 					multiple
-					hidden
-					onchange={onFilePicked}
+					bind:value={to}
+					onfilter={contactOptions}
+					option={contactOption}
+					onblur={() => commitTypedAddress("to")}
+					onchange={() => syncDraft("to")}
+					placeholder="recipient@example.com"
 				/>
-				{#if canDraft}
+			</div>
+			<!-- Convenience toggles (also Ctrl+Shift+C / Ctrl+Shift+B): kept out of
+			     the Tab sequence so Tab flows To → Subject → body directly. -->
+			{#if !showCc || !showBcc}
+				<span class="toggles">
+					{#if !showCc}<button
+							type="button"
+							class="toggle"
+							tabindex={-1}
+							onclick={() => (showCc = true)}>Cc</button
+						>{/if}
+					{#if !showBcc}<button
+							type="button"
+							class="toggle"
+							tabindex={-1}
+							onclick={() => (showBcc = true)}>Bcc</button
+						>{/if}
+				</span>
+			{/if}
+		</div>
+		<Expand show={showCc}>
+			<div class="row">
+				<label for="{uid}-cc">Cc</label>
+				<div class="field">
+					<Input
+						id="{uid}-cc"
+						multiple
+						bind:value={cc}
+						onfilter={contactOptions}
+						option={contactOption}
+						onblur={() => commitTypedAddress("cc")}
+						onchange={() => syncDraft("cc")}
+						placeholder="Add people to copy"
+					/>
+				</div>
+			</div>
+		</Expand>
+		<Expand show={showBcc}>
+			<div class="row">
+				<label for="{uid}-bcc">Bcc</label>
+				<div class="field">
+					<Input
+						id="{uid}-bcc"
+						multiple
+						bind:value={bcc}
+						onfilter={contactOptions}
+						option={contactOption}
+						onblur={() => commitTypedAddress("bcc")}
+						onchange={() => syncDraft("bcc")}
+						placeholder="Add people to copy privately"
+					/>
+				</div>
+			</div>
+		</Expand>
+
+		{#if showSubject}
+			<div class="row">
+				<label for="{uid}-subject">Subject</label>
+				<input
+					id="{uid}-subject"
+					class="subject"
+					bind:value={subject}
+					placeholder="Subject"
+				/>
+			</div>
+		{/if}
+	</div>
+{/snippet}
+
+<!-- Draft with AI, templates, attach: the tools beside Send. -->
+{#snippet tools()}
+	{#if canDraft}
+		<Button
+			icon
+			transparent
+			loading={drafting}
+			onclick={draftWithAI}
+			tooltip="Draft with AI — what you’ve typed becomes its brief"
+			aria-label="Draft with AI"
+		>
+			<Icon name="sparkles" size={18} />
+		</Button>
+	{/if}
+	<Button
+		icon
+		transparent
+		tooltip="Templates"
+		aria-label="Templates"
+		popover_placement={inline ? "top-start" : "bottom-end"}
+		popover_close_on_inside_click
+	>
+		<Icon name="file" size={18} />
+		{#snippet menu()}
+			<List>
+				{#each templates as { t, mb } (`${mb.org_id}:${t.id}`)}
+					<ListItem onclick={() => insertTemplate(t, mb)}>
+						<span class="identity-opt">
+							<span>{t.name}</span>
+							{#if mb.kind === "team"}<span class="identity-name">{mb.name}</span>{/if}
+						</span>
+					</ListItem>
+				{/each}
+				<ListItem onclick={saveAsTemplate}>
+					<span class="identity-opt"><span>Save this reply as a template</span></span>
+				</ListItem>
+			</List>
+		{/snippet}
+	</Button>
+	<Button
+		icon
+		transparent
+		onclick={() => fileInput?.click()}
+		tooltip="Attach (Ctrl+Shift+A)"
+		aria-label="Attach files"
+	>
+		<Icon name="paperclip" size={18} />
+	</Button>
+{/snippet}
+
+{#snippet sendButton()}
+	<Button
+		accent
+		size="0"
+		disabled={!canSend}
+		loading={sending}
+		onclick={send}
+		tooltip="Send (Ctrl+Enter)"
+	>
+		{sending ? "Sending…" : newSinceOpen && sendAnyway ? "Send anyway" : "Send"}
+	</Button>
+{/snippet}
+
+<!-- The composer itself: header rows, the body, attachments, and (inline) its
+     own action row. The modal puts the actions in its title bar instead. -->
+{#snippet content()}
+	<!-- svelte-ignore a11y_no_static_element_interactions -->
+	<div
+		class="compose"
+		class:inline
+		bind:this={overlayEl}
+		onkeydowncapture={onKeydownCapture}
+		onkeydown={onKeydown}
+		oninput={onFieldInput}
+		onfocusin={onFieldFocus}
+		ondragover={(e) => e.preventDefault()}
+		ondrop={onDrop}
+	>
+		<input bind:this={fileInput} type="file" multiple hidden onchange={onFilePicked} />
+		{#if inline}
+			<Expand show={!fieldsOpen}>
+				<button
+					type="button"
+					class="summary"
+					onclick={() => {
+						fieldsOpen = true;
+						void tick().then(() => fieldEl("to")?.focus());
+					}}
+					{@attach ripple({ opacity: 0.08 })}
+				>
+					<span class="rowlabel">To</span>
+					<span class="summary-text">{recipientSummary || "Add recipients"}</span>
+				</button>
+			</Expand>
+			<Expand show={fieldsOpen}>{@render fields()}</Expand>
+		{:else}
+			{@render fields()}
+		{/if}
+
+		<Expand show={alsoReplying.length > 0 || newSinceOpen}>
+			<!-- Shown only while it matters: someone else is answering too, or the
+			     conversation got a new message after you started. -->
+			<div class="collision" role="status">
+				{#if newSinceOpen}
+					A new message arrived in this conversation while you were writing.
+					{sendAnyway ? "Send again to send anyway." : ""}
+				{:else}
+					{alsoReplying.map((p) => p.user_name).join(", ")}
+					{alsoReplying.length > 1 ? "are" : "is"} replying to this too.
+				{/if}
+			</div>
+		</Expand>
+
+		<div class="body">
+			<EditorView {editor} />
+			{#if signaturePreview}
+				<div class="signature" aria-label="Signature">
+					<div class="sig-marker">--</div>
+					<pre>{signaturePreview}</pre>
+				</div>
+			{/if}
+			{#if quote}
+				<button
+					class="quote-toggle"
+					onclick={() => (quoteOpen = !quoteOpen)}
+					aria-expanded={quoteOpen}
+					aria-label={quoteOpen ? "Hide quoted text" : "Show quoted text"}
+					title={quoteOpen ? "Hide quoted text" : "Show quoted text"}
+					>•••</button
+				>
+				<Expand show={quoteOpen}>
+					<div class="quoted">{@html quoteHtml}</div>
+				</Expand>
+			{/if}
+		</div>
+
+		{#if attachments.length}
+			<div class="attachments">
+				{#each attachments as a (a.id)}
+					<span class="att-chip" class:uploading={a.uploading}>
+						<Icon name="paperclip" size={13} />
+						{a.filename} <span class="att-size">{fmtSize(a.size)}</span>
+						{#if a.uploading}<span class="att-status">uploading…</span>{/if}
+						<button
+							onclick={() => removeAttachment(a.id)}
+							aria-label="Remove attachment"
+							><Icon name="x" size={13} /></button
+						>
+					</span>
+				{/each}
+			</div>
+		{/if}
+
+		{#if inline}
+			<footer>
+				{@render sendButton()}
+				{@render tools()}
+				<span class="grow"></span>
+				{#if composer}
 					<Button
 						icon
 						transparent
-						loading={drafting}
-						onclick={draftWithAI}
-						tooltip="Draft with AI — what you’ve typed becomes its brief"
-						aria-label="Draft with AI"
+						onclick={popOut}
+						tooltip="Open in a window"
+						aria-label="Open in a window"
 					>
-						<Icon name="sparkles" size={18} />
+						<Icon name="maximize" size={17} />
 					</Button>
 				{/if}
-				<Button
-					icon
-					transparent
-					tooltip="Templates"
-					aria-label="Templates"
-					popover_placement="bottom-end"
-					popover_close_on_inside_click
-				>
-					<Icon name="file" size={18} />
-					{#snippet menu()}
-						<List>
-							{#each templates as { t, mb } (`${mb.org_id}:${t.id}`)}
-								<ListItem onclick={() => insertTemplate(t, mb)}>
-									<span class="identity-opt">
-										<span>{t.name}</span>
-										{#if mb.kind === "team"}<span class="identity-name">{mb.name}</span>{/if}
-									</span>
-								</ListItem>
-							{/each}
-							<ListItem onclick={saveAsTemplate}>
-								<span class="identity-opt"><span>Save this reply as a template</span></span>
-							</ListItem>
-						</List>
-					{/snippet}
+				<Button icon transparent onclick={discard} tooltip="Discard" aria-label="Discard draft">
+					<Icon name="trash" size={17} />
 				</Button>
-				<Button
-					icon
-					transparent
-					onclick={() => fileInput?.click()}
-					tooltip="Attach (Ctrl+Shift+A)"
-					aria-label="Attach files"
-				>
-					<Icon name="paperclip" size={18} />
-				</Button>
-				<Button
-					accent
-					size="0"
-					disabled={!canSend}
-					loading={sending}
-					onclick={send}
-					tooltip="Send (Ctrl+Enter)"
-				>
-					{sending ? "Sending…" : newSinceOpen && sendAnyway ? "Send anyway" : "Send"}
-				</Button>
-			</div>
-		{/snippet}
-	</Modal>
-</div>
+			</footer>
+		{/if}
+	</div>
+{/snippet}
+
+{#if inline}
+	{@render content()}
+{:else}
+	<!-- `.compose-host` scopes the no-animation CSS override to this modal only, so
+	     the dialog and its backdrop appear instantly (snappy) instead of animating. -->
+	<div class="compose-host">
+		<Modal
+			bind:open
+			onclose={close}
+			class="compose-modal"
+			{title}
+			width="640px"
+		>
+			{@render content()}
+
+			<!-- Actions live in the title bar; the shortcuts are on their tooltips
+			     (Esc-to-close needs no signpost). No footer. -->
+			{#snippet header_end()}
+				<div class="actions">
+					{@render tools()}
+					{@render sendButton()}
+				</div>
+			{/snippet}
+		</Modal>
+	</div>
+{/if}
 
 <style>
 	.collision {
@@ -1445,6 +1682,98 @@
 	.compose {
 		display: flex;
 		flex-direction: column;
+	}
+	/* --- inline: a card at the end of the conversation ---
+	   Same column and type as the mail above it. The Send button sits in the
+	   card's bottom-left corner with an even inset, so the card's radius is the
+	   button's plus that inset (concentric corners). */
+	.compose.inline {
+		--_inset: var(--space-2);
+		--_radius: calc(var(--radius-lg, 10px) + var(--_inset));
+		padding: 0 var(--space-4);
+		background: var(--color-bg-0);
+		border: 1px solid var(--color-border);
+		border-radius: var(--_radius);
+		box-shadow: 0 1px 2px color-mix(in oklab, black 6%, transparent);
+		transition: border-color 250ms;
+		@supports (corner-shape: squircle) {
+			corner-shape: squircle;
+			border-radius: calc(var(--_radius) * 2);
+		}
+		&:focus-within {
+			border-color: oklch(from var(--color-primary) l c h / 0.55);
+			transition: none;
+		}
+		.body {
+			min-height: 120px;
+			padding-top: var(--space-3);
+		}
+		.fields {
+			padding-top: var(--space-1);
+		}
+		/* The last header row needs no rule under it: the body follows. */
+		.fields > .row:last-child {
+			border-bottom: none;
+		}
+		.collision {
+			margin-inline: calc(-1 * var(--space-4));
+		}
+		.attachments {
+			border-top: none;
+		}
+		footer {
+			display: flex;
+			align-items: center;
+			gap: 2px;
+			/* Even inset from the card's bottom and left edges around Send. */
+			margin: 0 calc(var(--_inset) - var(--space-4)) var(--_inset);
+			padding-top: var(--space-1);
+		}
+		footer :global(.button.accent) {
+			margin-right: var(--space-1);
+		}
+		.grow {
+			flex: 1;
+		}
+	}
+	/* A reply's header, folded: "To Alice, Bob" — click to open the rows. */
+	.summary {
+		display: flex;
+		align-items: center;
+		gap: var(--space-3);
+		width: calc(100% + 2 * var(--space-2));
+		min-height: 40px;
+		margin: var(--space-1) calc(-1 * var(--space-2)) 0;
+		padding: 0 var(--space-2);
+		border: none;
+		border-radius: var(--radius-md);
+		background: none;
+		color: inherit;
+		font: inherit;
+		font-size: var(--font-size-1);
+		text-align: left;
+		cursor: pointer;
+		position: relative;
+		overflow: hidden;
+		transition: background-color 300ms;
+		&:hover {
+			background: oklch(from var(--color-text) l c h / 0.05);
+			transition: none;
+		}
+		&:focus-visible {
+			outline: 2px solid var(--color-primary);
+			outline-offset: -2px;
+		}
+		.rowlabel {
+			line-height: inherit;
+			align-self: center;
+		}
+	}
+	.summary-text {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 	/* --- header: one quiet form. Label column + borderless field per row, a
 	   hairline between rows, the same type size everywhere. --- */

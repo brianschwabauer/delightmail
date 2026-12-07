@@ -28,7 +28,10 @@
 	import type { Thread, Message, Identity } from '#lib/schema.ts';
 	import type { ThreadActionName } from '#lib/mail/actions.ts';
 
-	const compose = getContext<{ open: (init?: ComposeInit) => void }>('mail:compose');
+	const compose = getContext<{
+		open: (init?: ComposeInit, opts?: { modal?: boolean }) => void;
+		setInline: (handler: ((init: ComposeInit) => boolean) | null) => void;
+	}>('mail:compose');
 	const drawer = getContext<{ open: () => void }>('mail:drawer');
 
 	const { data } = $props();
@@ -135,6 +138,17 @@
 	let openMessages = $state<Message[]>([]);
 	let density = $state<Density>('comfortable');
 	let confirmingDelete = $state(false);
+	/** A reply just started (r / R / w, or an undone send coming back): the reader
+	 *  showing its thread puts the composer at the end of the conversation. */
+	let inlineReply = $state<{ key: string; thread_id: string; init: ComposeInit } | null>(null);
+	/** A new message, written in the reading pane (desktop; a phone gets the dialog). */
+	let newMessage = $state<{ key: string; init: ComposeInit } | null>(null);
+	/** Bumped to put the keyboard in the open thread's reply or note. */
+	let focusRequest = $state<{ kind: 'reply' | 'note'; n: number } | null>(null);
+	function requestFocus(kind: 'reply' | 'note') {
+		focusRequest = { kind, n: (focusRequest?.n ?? 0) + 1 };
+		focus.set('reading');
+	}
 	let moving = $state(false);
 	let snoozing = $state(false);
 	const MOVE_FOLDERS = ['inbox', 'archive', 'spam', 'trash'] as const;
@@ -151,6 +165,22 @@
 		};
 		window.addEventListener('dm:open-thread', onOpenThread);
 		return () => window.removeEventListener('dm:open-thread', onOpenThread);
+	});
+	// Compose requests from anywhere (n, c, the FAB, the palette, an undone send)
+	// come here first: a reply goes into its conversation, a new message into the
+	// reading pane. A phone's new message keeps the full-screen dialog.
+	onMount(() => {
+		compose.setInline((init) => {
+			if (init.thread_id && init.kind) {
+				showReply(init);
+				return true;
+			}
+			if (isMobile.current) return false;
+			newMessage = { key: crypto.randomUUID(), init };
+			focus.set('reading');
+			return true;
+		});
+		return () => compose.setInline(null);
 	});
 	onMount(() => {
 		density = currentDensity();
@@ -426,7 +456,23 @@
 	 *  settle so the deferred load can't overwrite the deliberate choice. */
 	function commit(id: string | null) {
 		clearCommit();
+		newMessage = null;
 		openId = id;
+	}
+	// A reply belongs to its conversation: opening another one lets it go (its
+	// composer saves the draft, which the reader shows again when you come back).
+	$effect(() => {
+		const id = openId;
+		untrack(() => {
+			if (inlineReply && inlineReply.thread_id !== id) inlineReply = null;
+		});
+	});
+	function showReply(init: ComposeInit) {
+		const thread_id = String(init.thread_id);
+		if (openId !== thread_id) commit(thread_id);
+		else newMessage = null;
+		inlineReply = { key: crypto.randomUUID(), thread_id, init };
+		focus.set('reading');
 	}
 	/** Show the cursor thread in the reading pane as a live preview, without
 	 *  stealing focus (yazi-style: moving the cursor previews the "child"). The
@@ -445,6 +491,7 @@
 		// to settle, so holding j doesn't start a load per keystroke.
 		const id = String(t.id);
 		clearCommit();
+		newMessage = null;
 		warmAround(cursor);
 		if (isWarm(id, resolvedScheme(), mailboxes.forThread(id).org)) {
 			openId = id;
@@ -667,12 +714,9 @@
 	}
 	function paneRight() {
 		if (!focus.is('list')) return;
-		// Drafts open in the compose overlay; everything else is already showing
-		// as a live preview, so → just moves focus into the reader to scroll it.
-		if (view === 'drafts') {
-			openCursor();
-			return;
-		}
+		// In Drafts, → also puts the cursor in the draft (openCursor); everything
+		// else is already showing as a live preview, so → just moves focus into
+		// the reader to scroll it.
 		// Commit the cursor thread NOW (even if a preview settle is still pending) so
 		// → always opens exactly what's under the cursor, with no settle-delay flash.
 		openCursor();
@@ -694,57 +738,10 @@
 		}
 		const t = docs[cursor];
 		if (!t) return;
-		// In Drafts, opening resumes editing in the compose overlay, not the reader.
-		if (view === 'drafts') {
-			void openDraft(t);
-			return;
-		}
 		commit(String(t.id));
+		// In Drafts, opening means writing: the draft is right there in the reader.
+		if (view === 'drafts') requestFocus('reply');
 	}
-	async function openDraft(t: Thread) {
-		// Prefer the draft message the reader already loaded (the Drafts preview
-		// mirrors it up via openMessages). The fallback `latestMessage` orders by
-		// `date`, which the server-side search rejects — so relying on it alone
-		// would silently fail to resume the draft.
-		const loaded = openMessages.find((mm) => String(mm.thread_id) === String(t.id)) ?? null;
-		let m = loaded ?? (await latestMessage(String(t.id)));
-		if (!m) return;
-		// `draft_doc` is not a searchable field, so a message that came out of the
-		// client index (or a sparse server hit) simply doesn't carry it. Resuming
-		// from such a row opened an EMPTY editor — and the first autosave then
-		// overwrote the real body with that emptiness. Fetch the whole row first.
-		// The identity rows come along so the draft resumes from the address it
-		// was written as (identity_email), not whichever identity is listed first.
-		const [full, identities] = await Promise.all([
-			m.draft_doc == null ? fullMessage(String(m.id), String(t.id)) : m,
-			loadIdentities(String(t.id)),
-		]);
-		if (!full) {
-			toast('Could not load the draft — try again in a moment.');
-			return;
-		}
-		m = full;
-		const identity = resolveReplyIdentity(identities, {
-			received_as: m.identity_email ?? m.from?.email ?? undefined,
-			account_id: m.account_id ? String(m.account_id) : undefined,
-		});
-		let bodyDoc: unknown;
-		try {
-			bodyDoc = m.draft_doc ? JSON.parse(m.draft_doc) : undefined;
-		} catch {
-			bodyDoc = undefined;
-		}
-		compose.open({
-			draft_id: String(m.id),
-			thread_id: String(t.id),
-			identity_id: identity?.id,
-			to: nzList(m.to),
-			cc: nzList(m.cc),
-			subject: m.subject ?? '',
-			bodyDoc,
-		});
-	}
-
 	// D → confirm-modal defaulting to Yes (Enter confirms, Esc cancels) — never
 	// hard-delete on a single keystroke (Gmail-scope caveat).
 	function askDelete() {
@@ -852,7 +849,7 @@
 	}
 	/** Latest inbound message of the yank target from the reader's loaded docs. */
 	function yankMessage(t: Thread): Message | null {
-		const loaded = openMessages.filter((m) => String(m.thread_id) === String(t.id));
+		const loaded = openMessages.filter((m) => String(m.thread_id) === String(t.id) && !m.is_draft);
 		for (let i = loaded.length - 1; i >= 0; i--) if (!loaded[i].is_outbound) return loaded[i];
 		return loaded[loaded.length - 1] ?? null;
 	}
@@ -1001,7 +998,7 @@
 			const res = await mailboxes
 				.forThread(threadId)
 				.db.list('message', {
-					where: { thread_id: { eq: threadId } },
+					where: { thread_id: { eq: threadId }, is_draft: false },
 					order: [{ field: 'date', direction: 'DESC' }],
 					limit: 1,
 				})
@@ -1035,6 +1032,20 @@
 		// re-sorted list can leave the cursor pointing elsewhere.
 		const t = docs.find((d) => String(d.id) === openId) ?? docs[cursor];
 		if (!t) return;
+		// Already writing here: go back to that draft rather than starting another.
+		const mb = mailboxes.forThread(String(t.id));
+		if (
+			openId === String(t.id) &&
+			openMessages.some(
+				(mm) =>
+					mm.is_draft &&
+					String(mm.thread_id) === openId &&
+					(mb.kind !== 'team' || mm.sent_by?.id === mailboxes.me),
+			)
+		) {
+			requestFocus('reply');
+			return;
+		}
 		// The reader's messages pick WHICH message to answer (date-ASC, so the last
 		// non-draft is the latest); only query when replying to a thread that isn't
 		// the one on screen.
@@ -1109,7 +1120,7 @@
 				thread_id: String(t.id),
 			};
 		}
-		compose.open(init);
+		showReply(init);
 	}
 
 	// --- team assignment ---
@@ -1135,15 +1146,11 @@
 	}
 	/** `C`: write a note on the open conversation (shared in a team, private otherwise). */
 	function focusNote() {
-		const field = readingEl?.querySelector<HTMLTextAreaElement>(
-			'.reader-slot:not(.staged) .note-field',
-		);
-		if (!field) {
+		if (!openId) {
 			toast('Open a conversation first.');
 			return;
 		}
-		focus.set('reading');
-		field.focus();
+		requestFocus('note');
 	}
 
 	// Toggle direction is decided by the first target's current state.
@@ -1153,6 +1160,12 @@
 	function readTarget(): ThreadActionName {
 		return (targets()[0]?.unread_count ?? 0) > 0 ? 'read' : 'unread';
 	}
+
+	let NewCompose = $state<typeof import('#lib/components/Compose.svelte').default | null>(null);
+	$effect(() => {
+		if (newMessage && !NewCompose)
+			void import('#lib/components/Compose.svelte').then((m) => (NewCompose = m.default));
+	});
 
 	/** The thread currently shown in the reader (for the Archive/Unarchive toggle). */
 	const openThread = $derived(docs.find((d) => String(d.id) === openId) ?? null);
@@ -1388,6 +1401,7 @@
 				else if (searching) endSearch();
 				else if (filtering) endFilter();
 				else if (selected.size) clearSelection();
+				else if (newMessage) { newMessage = null; focus.set('list'); }
 				else if (openId) { openId = null; focus.set('list'); }
 				else focus.set('list');
 			} },
@@ -1515,6 +1529,7 @@
 			{density}
 			{view}
 			celebrate={clearedByAction}
+			hasDraft={(t) => ((t.draft_by as string[] | null | undefined) ?? []).includes(mailboxes.me)}
 			assigneeOf={(t) => {
 				const mb = mailboxes.forThread(String(t.id));
 				return mb.kind === 'team' ? mailboxes.nameOf(mb, t.assignee_id) : undefined;
@@ -1559,12 +1574,33 @@
 	class:active={focus.is('reading')}
 	class:mobile-open={!!openId}
 	bind:this={readingEl}
-	onmousedowncapture={() => openId && focus.set('reading')}>
+	onmousedowncapture={() => (openId || newMessage) && focus.set('reading')}>
+	{#if newMessage && NewCompose}
+		<!-- A new message is written where mail is read. Leaving it (Esc, opening a
+		     thread) keeps it in Drafts. -->
+		<section class="new-message">
+			<header><h1>New message</h1></header>
+			{#key newMessage.key}
+				<NewCompose
+					{db}
+					init={newMessage.init}
+					variant="inline"
+					announceSave
+					onClose={() => {
+						newMessage = null;
+						focus.set('list');
+					}} />
+			{/key}
+		</section>
+	{/if}
 	{#each [0, 1] as const as i (i)}
 		{@const slotId = slots[i]}
 		{@const slotDoc = slotThread(slotId)}
 		{@const slotMailbox = mailboxes.forThread(slotId)}
-		<div class="reader-slot" class:staged={i !== shownSlot} aria-hidden={i !== shownSlot}>
+		<div
+			class="reader-slot"
+			class:staged={i !== shownSlot || !!newMessage}
+			aria-hidden={i !== shownSlot || !!newMessage}>
 			<!-- A reader's queries are bound to the database it mounted with, so a slot
 			     moving between mailboxes (personal ↔ team) gets a fresh reader. -->
 			{#key slotMailbox.org_id}
@@ -1576,7 +1612,7 @@
 				folder={(slotDoc?.folder as string | undefined) ?? null}
 				markReadActive={focus.is('list') || focus.is('reading')}
 				holdSkeleton={i === shownSlot && skeletonHeld}
-				onScreen={i === shownSlot}
+				onScreen={i === shownSlot && !newMessage}
 				onReady={(id) => onSlotReady(i, id)}
 				onDocs={(m) => {
 					// Reply/forward act on the thread you've moved to, staged or shown.
@@ -1590,8 +1626,10 @@
 					commit(null);
 					focus.set('list');
 				}}
-				onEditDraft={() => openThread && void openDraft(openThread)}
-				onAssign={slotMailbox.kind === 'team' && slotDoc ? (id) => assignThreads([slotDoc], id) : undefined} />
+				onAssign={slotMailbox.kind === 'team' && slotDoc ? (id) => assignThreads([slotDoc], id) : undefined}
+				reply={inlineReply && inlineReply.thread_id === slotId ? inlineReply : null}
+				onReplyClosed={() => (inlineReply = null)}
+				{focusRequest} />
 			{/key}
 		</div>
 	{/each}
@@ -1767,6 +1805,19 @@
 	.reader-slot {
 		min-height: 100%;
 	}
+	/* Same column and title as a conversation, so writing reads like reading. */
+	.new-message {
+		max-width: 76ch;
+		margin: 0 auto;
+		padding: var(--space-4) var(--space-5) var(--space-6);
+		h1 {
+			margin: 0 0 var(--space-3);
+			font-size: var(--font-size-3);
+			font-weight: var(--font-weight-semibold, 600);
+			letter-spacing: -0.01em;
+			line-height: 1.25;
+		}
+	}
 	/* The incoming thread: full size (so its body frame lays out and measures
 	   exactly as it will on screen) but invisible, inert, and clipped so it
 	   adds nothing to the pane's scroll height. */
@@ -1853,6 +1904,10 @@
 			padding-top: env(safe-area-inset-top);
 			/* Keep the last message clear of the fixed action bar below. */
 			padding-bottom: calc(56px + env(safe-area-inset-bottom));
+		}
+		/* Writing a reply: the keyboard needs the room more than the action bar. */
+		.reading-pane:has(:global(.compose.inline:focus-within)) ~ .reader-bar {
+			display: none;
 		}
 		.reader-bar {
 			display: flex;

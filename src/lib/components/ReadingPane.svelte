@@ -1,7 +1,8 @@
 <script lang="ts">
-	import { onDestroy, tick, untrack } from 'svelte';
+	import { getContext, onDestroy, tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { Avatar, Button, Expand, List, ListItem, toast } from '@delightstack/components';
+	import { slide } from 'svelte/transition';
 	import { ripple } from '@delightstack/utilities';
 	import Icon from './Icon.svelte';
 	import Hint from './Hint.svelte';
@@ -12,7 +13,6 @@
 	import { useMailboxes } from '#lib/mail/mailboxes.svelte.ts';
 	import NoteComposer from './NoteComposer.svelte';
 	import type { ThreadActionName } from '#lib/mail/actions.ts';
-	import { docToText } from '#lib/mail/compose.ts';
 	import {
 		threadSenderLabel,
 		threadParticipants,
@@ -22,6 +22,8 @@
 	import { warmMessages, rememberMessages } from '#lib/mail/warm-threads.ts';
 	import MessageBody from './MessageBody.svelte';
 	import { orgHeaders, withOrg } from '#lib/mail/org-url.ts';
+	import type { ComposeInit } from './Compose.svelte';
+	import { isDismissed, recalledDraft, settled } from '#lib/mail/draft-memory.svelte.ts';
 
 	const scope = useScope();
 
@@ -52,8 +54,6 @@
 		onSnooze?: () => void;
 		/** Open the page's "Move to…" picker for this thread. */
 		onMove?: () => void;
-		/** Resume the previewed draft in the compose overlay (Drafts folder). */
-		onEditDraft?: () => void;
 		/** Mobile: the reader is a full-screen push — this closes it (back arrow). */
 		onBack?: () => void;
 		/**
@@ -75,6 +75,14 @@
 		onScreen?: boolean;
 		/** Assign the thread (team conversations): a member id, or null to unassign. */
 		onAssign?: (assignee_id: string | null) => void;
+		/** A reply just started here (r / R / w, or an undone send coming back):
+		 *  shown inline at the end of the conversation. */
+		reply?: { key: string; init: ComposeInit } | null;
+		/** That reply's composer closed (sent, discarded, popped out). */
+		onReplyClosed?: () => void;
+		/** Bumped by the page to put the keyboard in the reply (or note) at the
+		 *  end of the conversation. */
+		focusRequest?: { kind: 'reply' | 'note'; n: number } | null;
 	}
 	const {
 		db,
@@ -88,12 +96,14 @@
 		onAct,
 		onSnooze,
 		onMove,
-		onEditDraft,
 		onBack,
 		onReady,
 		holdSkeleton = false,
 		onScreen = true,
 		onAssign,
+		reply = null,
+		onReplyClosed,
+		focusRequest = null,
 	}: Props = $props();
 
 	// --- team conversations: timeline, assignment, presence ---
@@ -233,7 +243,8 @@
 		}
 	}
 
-	const docs = $derived.by(() => {
+	/** Every row of the open thread, unsent drafts included. */
+	const allDocs = $derived.by(() => {
 		if (!threadId) return [];
 		const local = (messages.items ?? []) as Message[];
 		// The live handle still holds the PREVIOUS thread's rows for a moment
@@ -245,6 +256,9 @@
 		if (warm?.length) return warm;
 		return fallbackThread === threadId ? fallbackDocs : [];
 	});
+	/** The conversation's mail. Unsent drafts aren't mail yet: yours opens in the
+	 *  composer at the end, a teammate's shows as a line saying they're writing. */
+	const docs = $derived(allDocs.filter((m) => !m.is_draft));
 	// Whatever the reader loads becomes warm, so going back to it is instant too.
 	$effect(() => {
 		const local = (messages.items ?? []) as Message[];
@@ -365,7 +379,7 @@
 	// Hand the loaded thread up to the page so reply/forward can act on messages
 	// already in memory instead of issuing a fresh (possibly hanging) query.
 	$effect(() => {
-		onDocs?.(docs);
+		onDocs?.(allDocs);
 	});
 	const latestDoc = $derived(docs.length ? docs[docs.length - 1] : null);
 	const latestId = $derived(latestDoc?.id ?? null);
@@ -387,7 +401,7 @@
 				? { thread, ids: { ...painted.ids, [message_id]: true } }
 				: { thread, ids: { [message_id]: true } };
 	}
-	const subject = $derived(docs[0]?.subject || '(no subject)');
+	const subject = $derived((docs[0] ?? allDocs[0])?.subject || '(no subject)');
 	const starred = $derived(docs.some((m) => m.is_starred));
 
 	// --- instant preview gating (yazi-style) ---
@@ -395,7 +409,7 @@
 	// the real thread can render. Until then (fast scroll / still loading) the reader
 	// keeps the SAME shell — subject, sender row, toolbar — and only the body swaps to
 	// a shimmer skeleton, so holding ↑/↓ never shifts the layout, only its text.
-	const loadedThreadId = $derived(docs.length ? String(docs[0].thread_id) : null);
+	const loadedThreadId = $derived(allDocs.length ? String(allDocs[0].thread_id) : null);
 	const ready = $derived(!!threadId && loadedThreadId === String(threadId));
 	const showMessages = $derived(
 		ready && (!previewThread || String(previewThread.id) === String(threadId)),
@@ -418,42 +432,232 @@
 
 	// A standalone draft thread (every message is a draft) gets a read-only preview
 	// instead of the normal reader; Enter/→ resumes it in the compose overlay.
-	const draftMsg = $derived(docs.length > 0 && docs.every((m) => m.is_draft) ? docs[0] : null);
-	// `draft_doc` isn't indexed, so a draft row out of the client index has no
-	// body — fetch the full row for the preview instead of showing it empty.
-	let draftDocFetched = $state<{ id: string; doc: string | undefined } | null>(null);
-	$effect(() => {
-		const m = draftMsg;
-		if (!m || m.draft_doc != null) return;
-		const id = String(m.id);
-		if (untrack(() => draftDocFetched)?.id === id) return;
-		const e = db.entity('message', id);
-		void e
-			.load()
-			.then(() => {
-				const doc = (e.loaded ? (e.value as Message).draft_doc : undefined) ?? undefined;
-				draftDocFetched = { id, doc };
-			})
-			.catch(() => {});
-	});
-	const draftBody = $derived.by(() => {
-		if (!draftMsg) return '';
-		const raw =
-			draftMsg.draft_doc ??
-			(draftDocFetched?.id === String(draftMsg.id) ? draftDocFetched.doc : undefined);
-		if (!raw) return '';
-		try {
-			return docToText(JSON.parse(raw)).trim();
-		} catch {
-			return '';
-		}
-	});
+	const draftMsg = $derived(docs.length === 0 && allDocs.length > 0 ? allDocs[0] : null);
 	// Draft-ness is known from the thread's folder BEFORE its messages load, so the
 	// draft shell (Continue editing / Discard) shows immediately too — no toolbar flip
 	// between the skeleton and the loaded reader.
 	const isDraft = $derived(
 		showMessages ? !!draftMsg : previewThread?.folder === 'drafts',
 	);
+
+	// --- Writing back: the dock at the end of the conversation ---
+	// Your reply is written right under the mail it answers (scroll up to reread
+	// it), and a saved draft is simply there when you come back to the thread.
+	const composeCtx = getContext<
+		{ editing: () => { thread_id?: string; draft_id?: string } | null } | undefined
+	>('mail:compose');
+	/** Whose draft a row is: in a team each names its writer; a personal
+	 *  mailbox only has yours. */
+	function mine(m: Message): boolean {
+		return !team || m.sent_by?.id === mailboxes.me;
+	}
+	/** Your unsent draft here (the newest, should there somehow be two). */
+	const myDraft = $derived(
+		showMessages ? (allDocs.findLast((m) => m.is_draft && mine(m)) ?? null) : null,
+	);
+	/** Teammates with an unsent reply here (live ones also show as presence). */
+	const othersDrafting = $derived(
+		team && showMessages
+			? [
+					...new Set(
+						allDocs
+							.filter((m) => m.is_draft && !mine(m))
+							.map((m) => m.sent_by?.name || 'A teammate'),
+					),
+				]
+			: [],
+	);
+	/** The compose dialog has this draft open (popped out): it isn't edited here too. */
+	const poppedOut = $derived.by(() => {
+		const e = composeCtx?.editing();
+		if (!e || !threadId) return false;
+		return (
+			e.thread_id === String(threadId) || (!!myDraft && e.draft_id === String(myDraft.id))
+		);
+	});
+
+	// The saved draft as a composer: its full row (the index carries no draft_doc,
+	// recipients or threading), read once any composer that just closed on this
+	// thread has finished saving it. What that composer last held wins when it's
+	// newer than the row (its save failed, or hasn't synced back yet).
+	let draftInit = $state<{ id: string; init: ComposeInit } | null>(null);
+	let loadingDraft: string | null = null;
+	$effect(() => {
+		const m = myDraft;
+		const tid = threadId ? String(threadId) : null;
+		const replying = !!reply && String(reply.init.thread_id) === tid;
+		if (!m || !tid || replying || poppedOut || isDismissed(String(m.id))) return;
+		const id = String(m.id);
+		if (untrack(() => draftInit)?.id === id || loadingDraft === id) return;
+		loadingDraft = id;
+		void loadDraftInit(id, tid, docs.length === 0).finally(() => {
+			if (loadingDraft === id) loadingDraft = null;
+		});
+	});
+	async function loadDraftInit(id: string, tid: string, standalone: boolean) {
+		// A composer closing in this same update (leaving the thread, the dialog
+		// closing) registers its last save as it tears down: let that happen first.
+		await tick();
+		await settled(tid);
+		const memory = recalledDraft(id);
+		let row: Message | null = null;
+		try {
+			// The thread's own mailbox, as the list knows it by now: a reader opened
+			// from a bare ?t= link can still be bound to the personal one.
+			const e = mailboxes.forThread(tid).db.entity('message', id);
+			await e.load();
+			row = e.loaded ? (e.value as Message) : null;
+		} catch {
+			/* offline — the remembered copy, if any, still opens */
+		}
+		if (String(threadId) !== tid || isDismissed(id) || (!row && !memory)) return;
+		const row_at = (row as { updated_at?: number } | null)?.updated_at ?? 0;
+		const draft_org = mailboxes.forThread(tid).org_id;
+		if (memory && (!row || memory.at >= row_at)) {
+			draftInit = { id, init: { ...memory.init, draft_id: id, draft_org } };
+			return;
+		}
+		const r = row!;
+		let bodyDoc: unknown;
+		try {
+			bodyDoc = r.draft_doc ? JSON.parse(r.draft_doc) : undefined;
+		} catch {
+			bodyDoc = undefined;
+		}
+		const addrs = (list: Message['to']) =>
+			(list ?? []).map((a) => ({ name: a.name ?? undefined, email: a.email ?? undefined }));
+		draftInit = {
+			id,
+			init: {
+				// A draft in its own thread is a new message; in a conversation it
+				// answers it (a forward carries no In-Reply-To).
+				kind: standalone ? undefined : r.in_reply_to ? 'reply' : 'forward',
+				to: addrs(r.to) as ComposeInit['to'],
+				cc: addrs(r.cc) as ComposeInit['cc'],
+				subject: r.subject ?? '',
+				bodyDoc,
+				identity_email: r.identity_email ?? r.from?.email ?? undefined,
+				in_reply_to: r.in_reply_to ?? undefined,
+				references: (r.references ?? []).filter(
+					(x): x is string => typeof x === 'string' && x.length > 0,
+				),
+				thread_id: standalone ? undefined : tid,
+				draft_id: id,
+				draft_org,
+			},
+		};
+	}
+
+	/** The composer the dock shows: a reply just started here, else your saved draft. */
+	const composing = $derived.by(() => {
+		if (!threadId || !showMessages) return null;
+		if (reply && String(reply.init.thread_id) === String(threadId))
+			return { key: `r:${reply.key}`, init: reply.init, explicit: true };
+		if (poppedOut || !myDraft || draftInit?.id !== String(myDraft.id)) return null;
+		if (isDismissed(draftInit.id)) return null;
+		return { key: `d:${draftInit.id}`, init: draftInit.init, explicit: false };
+	});
+	/** The composer is done (sent, discarded, popped out). By the time it says
+	 *  so `composing` may already be gone (popping out hides it), so this reads
+	 *  the props, not that. */
+	function composerClosed() {
+		draftInit = null;
+		if (reply && String(reply.init.thread_id) === String(threadId)) onReplyClosed?.();
+	}
+
+	// The editor is the app's largest chunk: loaded on first need (and usually
+	// already warm — the layout preloads it when the main thread is idle).
+	let ComposeC = $state<typeof import('./Compose.svelte').default | null>(null);
+	$effect(() => {
+		if ((composing || reply) && !ComposeC)
+			void import('./Compose.svelte').then((m) => (ComposeC = m.default));
+	});
+	let composerRef = $state<{ focusStart: () => void; discard: () => void } | undefined>();
+
+	/** Reply or Note: one place at the end of the conversation for both. */
+	let dockMode = $state<'reply' | 'note'>('reply');
+	let dockEl = $state<HTMLElement>();
+	function focusNoteField() {
+		void tick().then(() => dockEl?.querySelector<HTMLTextAreaElement>('.note-field')?.focus());
+	}
+	// The page asks for the keyboard to land in the reply (r on a thread that
+	// already has your draft, Enter in Drafts) or the note (C).
+	let focusPending = $state(false);
+	let lastFocusN = 0;
+	$effect(() => {
+		const req = focusRequest;
+		if (!req || req.n === lastFocusN || !onScreen) return;
+		lastFocusN = req.n;
+		untrack(() => {
+			if (req.kind === 'note') {
+				dockMode = 'note';
+				focusNoteField();
+			} else {
+				dockMode = 'reply';
+				focusPending = true;
+			}
+		});
+	});
+	$effect(() => {
+		if (!focusPending || !composerRef || !onScreen || veiled) return;
+		const ref = composerRef;
+		untrack(() => (focusPending = false));
+		void tick().then(() => ref.focusStart());
+	});
+	// A reply you just started takes the keyboard — once this reader is the one
+	// on screen (a hidden slot's fields can't hold focus).
+	let focusedKey: string | null = null;
+	$effect(() => {
+		const c = composing;
+		const ref = composerRef;
+		if (!c?.explicit || !ref || !onScreen || veiled || focusedKey === c.key) return;
+		focusedKey = c.key;
+		void tick().then(() => ref.focusStart());
+	});
+
+	// "Your reply ↓": while you've scrolled up to reread, a way back down to it.
+	let dockVisible = $state(true);
+	$effect(() => {
+		const el = dockEl;
+		if (!el || !onScreen) return;
+		const io = new IntersectionObserver(([e]) => (dockVisible = e.isIntersecting));
+		io.observe(el);
+		return () => io.disconnect();
+	});
+
+	/** Who the reply bar answers: the latest mail that isn't yours. */
+	const replyToName = $derived.by(() => {
+		// is_outbound isn't in the synced index rows: a team send names its sender,
+		// and your own addresses are known.
+		const m =
+			docs.findLast((x) => !x.is_outbound && !x.sent_by && !isSelf(whoEmail(x), x)) ?? latestDoc;
+		return m ? who(m) : '';
+	});
+
+	// New mail (and your own sent reply) slides in instead of popping into place.
+	// Only messages that arrive while the thread is open; never the first paint.
+	let knownIds: { thread: string | null; ids: Set<string> } = { thread: null, ids: new Set() };
+	const arrived = new SvelteSet<string>();
+	$effect(() => {
+		const tid = threadId ? String(threadId) : null;
+		if (!tid || !showMessages) return;
+		const ids = docs.map((m) => String(m.id));
+		untrack(() => {
+			if (knownIds.thread !== tid) {
+				knownIds = { thread: tid, ids: new Set(ids) };
+				arrived.clear();
+				return;
+			}
+			for (const id of ids) {
+				if (knownIds.ids.has(id)) continue;
+				knownIds.ids.add(id);
+				if (onScreen) arrived.add(id);
+			}
+		});
+	});
+	const reduceMotion =
+		typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+	const slideIn = { duration: reduceMotion ? 0 : 220 };
 
 	// Fully on screen: the messages are rendered and the body that opens
 	// expanded (the latest) has painted. A draft preview has no body frame.
@@ -484,9 +688,6 @@
 			untrack(() => onReady?.(id));
 		}
 	});
-	function addrList(list: Message['to']): string {
-		return (list ?? []).map((a) => a.name || a.email).filter(Boolean).join(', ');
-	}
 
 	// Expansion: a message opens by default when it's the latest, was unread when
 	// the thread opened, or is short enough that its snippet would be the whole
@@ -517,6 +718,10 @@
 			everOpened.clear();
 			unstacked = false;
 			scrolledFor = null;
+			if (changed) {
+				draftInit = null;
+				dockMode = 'reply';
+			}
 			if (changed) painted = { thread: null, ids: {} };
 			else {
 				unreadAtOpen = { thread: null, ids: new Set() };
@@ -870,39 +1075,26 @@
 					{/if}
 					<span class="draft-tag">Draft</span>
 					<h1 class="subject">{headSubject}</h1>
-					<div class="actions draft-actions">
-						<Button size="0" accent onclick={() => onEditDraft?.()}>
-							<Icon name="pencil" size={15} /> Continue editing
-						</Button>
-						{#if onAct}
-							<Hint label="Discard draft" keys={['d']}>
-								<Button size="0" transparent aria-label="Discard draft" onclick={() => onAct('trash')}>
-									<Icon name="trash" size={16} />
-								</Button>
-							</Hint>
-						{/if}
-					</div>
 				</div>
 			</div>
 		</header>
+		<!-- A message you haven't sent yet is written right here — no dialog. -->
 		<section class="message draft-preview">
-			{#if showMessages && draftMsg}
-				<dl class="draft-fields">
-					<div><dt>To</dt><dd>{addrList(draftMsg.to) || '—'}</dd></div>
-					{#if draftMsg.cc?.length}<div><dt>Cc</dt><dd>{addrList(draftMsg.cc)}</dd></div>{/if}
-				</dl>
-				{#if draftBody}
-					<p class="draft-body">{draftBody}</p>
-				{:else}
-					<p class="draft-empty">This draft is empty.</p>
-				{/if}
-				<p class="draft-hint">Press <kbd>↵</kbd> or <kbd>→</kbd> to keep writing.</p>
+			{#if composing && ComposeC}
+				{#key composing.key}
+					<ComposeC
+						bind:this={composerRef}
+						{db}
+						init={composing.init}
+						variant="inline"
+						autofocus={false}
+						active={onScreen}
+						onClose={composerClosed} />
+				{/key}
+			{:else if showMessages && draftMsg && !myDraft}
+				<p class="draft-empty">{draftMsg.sent_by?.name ?? 'A teammate'} is writing this message.</p>
 			{:else}
-				<!-- Same fields shell; the body content shimmers in. -->
-				<dl class="draft-fields">
-					<div><dt>To</dt><dd>{previewFrom}</dd></div>
-				</dl>
-				{@render shimmer(['100%', '94%', '70%'])}
+				<div class="draft-shell">{@render shimmer(['40%', '100%', '94%', '70%'])}</div>
 			{/if}
 		</section>
 	</article>
@@ -1138,10 +1330,14 @@
 						</Expand>
 					{/if}
 				{/each}
+				{#if othersDrafting.length}
+					<p class="activity">
+						{othersDrafting.join(', ')}
+						{othersDrafting.length > 1 ? 'have' : 'has'} an unsent reply here
+					</p>
+				{/if}
+				{@render dock()}
 			</div>
-			{#if threadId}
-				<NoteComposer {db} threadId={String(threadId)} {members} me={mailboxes.me} team={!!team} />
-			{/if}
 		{/if}
 		{#if !showMessages || veiled}
 			<!-- Skeleton: the SAME message shell (avatar, sender, date, framed body) as
@@ -1164,6 +1360,90 @@
 		{/if}
 	</article>
 {/if}
+
+<!-- The end of the conversation: your reply (a bar until you start one, then the
+     composer, holding your draft between visits) or a note. -->
+{#snippet dock()}
+	<div class="dock" bind:this={dockEl}>
+		<div class="dock-tabs" role="tablist" aria-label="Write">
+			<button
+				role="tab"
+				aria-selected={dockMode === 'reply'}
+				onclick={() => (dockMode = 'reply')}>
+				{myDraft || composing ? 'Your reply' : 'Reply'}
+			</button>
+			<button
+				role="tab"
+				aria-selected={dockMode === 'note'}
+				onclick={() => {
+					dockMode = 'note';
+					focusNoteField();
+				}}>{team ? 'Internal note' : 'Note'}</button>
+		</div>
+		<!-- Kept mounted behind the Note tab, so switching never drops the draft. -->
+		<div class="dock-reply" hidden={dockMode !== 'reply'}>
+			{#if composing && ComposeC}
+				{#key composing.key}
+					<div in:slide={slideIn}>
+						<ComposeC
+							bind:this={composerRef}
+							{db}
+							init={composing.init}
+							variant="inline"
+							autofocus={false}
+							active={onScreen}
+							onClose={composerClosed} />
+					</div>
+				{/key}
+			{:else if onReply}
+				{@const main = REPLY_KINDS[replyDefault]}
+				<div class="reply-bar">
+					<Hint label={main.label} keys={[main.key]} placement="top-start">
+						<button
+							class="reply-field"
+							onclick={() => onReply(replyDefault)}
+							{@attach ripple({ opacity: 0.06 })}>
+							<Icon name={main.icon} size={16} />
+							<span
+								>{replyDefault === 'reply_all'
+									? 'Reply all…'
+									: replyToName
+										? `Reply to ${replyToName}…`
+										: 'Reply…'}</span>
+						</button>
+					</Hint>
+					{#each REPLY_ORDER.filter((k) => k !== replyDefault) as kind (kind)}
+						<Hint label={REPLY_KINDS[kind].label} keys={[REPLY_KINDS[kind].key]}>
+							<Button
+								icon
+								transparent
+								class="neutral"
+								aria-label={REPLY_KINDS[kind].label}
+								onclick={() => onReply(kind)}>
+								<Icon name={REPLY_KINDS[kind].icon} size={17} />
+							</Button>
+						</Hint>
+					{/each}
+				</div>
+			{/if}
+		</div>
+		{#if dockMode === 'note' && threadId}
+			<NoteComposer {db} threadId={String(threadId)} {members} me={mailboxes.me} team={!!team} />
+		{/if}
+	</div>
+	{#if composing && !dockVisible && onScreen && !veiled && dockMode === 'reply'}
+		<!-- Sticks to the bottom of the pane while the reply is below the fold. -->
+		<div class="back-to-reply">
+			<button
+				transition:slide={{ duration: reduceMotion ? 0 : 160 }}
+				onclick={() => composerRef?.focusStart()}
+				{@attach ripple({ opacity: 0.1 })}>
+				<Icon name="chevron-down" size={15} />
+				{composing.explicit ? 'Your reply' : 'Your draft'}
+			</button>
+		</div>
+	{/if}
+{/snippet}
 
 <!-- A team conversation's timeline entry: a comment card (internal, never sent)
      or a one-line record of who did what. -->
@@ -1197,7 +1477,7 @@
 	{@const id = String(m.id)}
 	{@const open = isExpanded(m)}
 	{@const line = recipientLine(m)}
-	<section class="message" data-mid={id}>
+	<section class="message" class:arrived={arrived.has(id)} data-mid={id}>
 		<div class="head-wrap">
 			<button
 				class="msg-head"
@@ -1393,19 +1673,6 @@
 		/* optically center against the subject's first line */
 		margin-top: 3px;
 	}
-	/* The action cluster rides the subject's first line, pinned right. A long
-	   subject wraps underneath it instead of pushing it around (spatial
-	   stability: the icons never move while you read). */
-	.actions {
-		display: flex;
-		align-items: center;
-		gap: 2px;
-		margin-left: auto;
-		flex-shrink: 0;
-		/* subject line-height 1.25 at font-size-3 ≈ 30px; the size-0 buttons are
-		   shorter — nudge down so the icons sit on the subject's optical center. */
-		margin-top: 1px;
-	}
 	.star {
 		display: inline-flex;
 		align-items: center;
@@ -1514,43 +1781,11 @@
 		margin: var(--space-4) auto;
 		padding: 0 var(--space-5);
 	}
-	.draft-fields {
-		margin: 0 0 var(--space-4);
-		padding: 0 0 var(--space-3);
-		border-bottom: 1px solid var(--dm-hairline);
-	}
-	.draft-fields > div {
-		display: flex;
-		gap: var(--space-2);
-		font-size: var(--font-size-0);
-		padding: 2px 0;
-	}
-	.draft-fields dt {
-		width: 40px;
-		flex-shrink: 0;
-		color: var(--color-text-disabled);
-	}
-	.draft-fields dd {
-		margin: 0;
-		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-	.draft-body {
-		margin: 0;
-		white-space: pre-wrap;
-		line-height: 1.6;
-		color: var(--color-text);
+	.draft-shell {
+		padding-top: var(--space-2);
 	}
 	.draft-empty {
 		margin: 0;
-		color: var(--color-text-disabled);
-		font-style: italic;
-	}
-	.draft-hint {
-		margin: var(--space-5) 0 0;
-		font-size: var(--font-size-00);
 		color: var(--color-text-disabled);
 	}
 	.subject {
@@ -1657,6 +1892,160 @@
 	}
 	.messages > .message:first-child {
 		border-top: none;
+	}
+	/* --- the dock: reply / note at the end of the conversation --- */
+	/* Same column as the mail above it. */
+	.dock {
+		max-width: 76ch;
+		margin: var(--space-3) auto var(--space-6);
+		padding: 0 var(--space-5);
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+		/* NoteComposer brings its own column; here it's already in one. */
+		:global(.team-note) {
+			margin: 0;
+			padding: 0;
+		}
+	}
+	.dock-tabs {
+		display: flex;
+		gap: 2px;
+		button {
+			position: relative;
+			min-height: 26px;
+			padding: 0 var(--space-2);
+			border: none;
+			border-radius: var(--radius-cap, 99px);
+			background: transparent;
+			color: var(--color-text-disabled);
+			font: inherit;
+			font-size: var(--font-size-0);
+			cursor: pointer;
+			transition:
+				color 250ms,
+				background-color 250ms;
+			&:hover {
+				color: var(--color-text);
+				transition: none;
+			}
+			&[aria-selected='true'] {
+				color: var(--color-text);
+				background: oklch(from var(--color-text) l c h / 0.07);
+			}
+			&:focus-visible {
+				outline: 2px solid var(--color-primary);
+				outline-offset: 1px;
+			}
+		}
+	}
+	.reply-bar {
+		display: flex;
+		align-items: center;
+		gap: 2px;
+		/* The main field fills the row; its Hint wrapper is the flex item. */
+		> :global(:first-child) {
+			flex: 1;
+			min-width: 0;
+			display: flex;
+		}
+	}
+	/* Looks like the field it turns into: a quiet box you click to start writing. */
+	.reply-field {
+		--_radius: var(--radius-lg, 10px);
+		position: relative;
+		overflow: hidden;
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		width: 100%;
+		min-height: 44px;
+		padding: 0 var(--space-3);
+		border: 1px solid var(--color-border);
+		border-radius: var(--_radius);
+		background: var(--color-bg-0);
+		color: var(--color-text-disabled);
+		font: inherit;
+		text-align: left;
+		cursor: text;
+		transition:
+			border-color 300ms,
+			color 300ms,
+			translate 200ms ease;
+		@supports (corner-shape: squircle) {
+			corner-shape: squircle;
+			border-radius: calc(var(--_radius) * 2);
+		}
+		span {
+			min-width: 0;
+			overflow: hidden;
+			text-overflow: ellipsis;
+			white-space: nowrap;
+		}
+		&:hover {
+			border-color: oklch(from var(--color-text) l c h / 0.3);
+			color: var(--color-text-muted, var(--color-text));
+			transition: translate 200ms ease;
+		}
+		&:active {
+			translate: 0 1px;
+		}
+		&:focus-visible {
+			outline: 2px solid var(--color-primary);
+			outline-offset: 1px;
+		}
+	}
+	/* "Your reply ↓": a zero-height sticky row at the bottom of the pane. */
+	.back-to-reply {
+		position: sticky;
+		bottom: var(--space-4);
+		z-index: 2;
+		height: 0;
+		display: flex;
+		justify-content: center;
+		button {
+			position: relative;
+			overflow: hidden;
+			translate: 0 -100%;
+			display: inline-flex;
+			align-items: center;
+			gap: 6px;
+			min-height: 32px;
+			padding: 0 var(--space-3);
+			border: 1px solid var(--color-border);
+			border-radius: var(--radius-cap, 99px);
+			background: var(--color-bg-1);
+			color: var(--color-text);
+			font: inherit;
+			font-size: var(--font-size-0);
+			box-shadow: 0 4px 14px oklch(0 0 0 / 0.2);
+			cursor: pointer;
+			transition: background-color 300ms;
+			&:hover {
+				background: var(--color-bg-2);
+				transition: none;
+			}
+		}
+	}
+	/* Mail that arrives while the thread is open (your own sent reply too). */
+	.message.arrived {
+		animation: arrive 320ms cubic-bezier(0.25, 1, 0.5, 1) both;
+	}
+	@keyframes arrive {
+		from {
+			opacity: 0;
+			translate: 0 10px;
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.message.arrived {
+			animation-name: fade-in;
+		}
+		@keyframes fade-in {
+			from {
+				opacity: 0;
+			}
+		}
 	}
 	/* --- team timeline: internal comments and activity lines --- */
 	/* Same column as a message, so notes line up with the mail around them. */
@@ -2022,10 +2411,7 @@
 		.backbtn:active {
 			background: var(--color-bg-3);
 		}
-		/* The desktop icon cluster gives way to the page's fixed bottom action
-		   bar; the draft CTA has no bottom-bar stand-in, so it stays — wrapping
-		   onto its own line under the (narrow) subject. */
-		.actions:not(.draft-actions),
+		/* The desktop toolbar gives way to the page's fixed bottom action bar. */
 		.toolbar {
 			display: none;
 		}
@@ -2037,18 +2423,19 @@
 		.subject-row {
 			flex-wrap: wrap;
 		}
-		.draft-actions {
-			margin-left: 0;
-			flex-basis: 100%;
-		}
 		.body-surface.bare {
 			margin-left: 0;
 		}
 		.head-col,
 		.message,
-		.draft-preview {
+		.draft-preview,
+		.dock {
 			padding-left: var(--space-3);
 			padding-right: var(--space-3);
+		}
+		/* Clear of the page's fixed action bar. */
+		.back-to-reply {
+			bottom: calc(var(--space-4) + 56px + env(safe-area-inset-bottom));
 		}
 		.ph-sub {
 			display: none;

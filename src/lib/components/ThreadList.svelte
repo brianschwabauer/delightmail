@@ -38,6 +38,8 @@
 		/** Who a team conversation is assigned to ("You" for the signed-in member);
 		 *  undefined when unassigned or not a team conversation. */
 		assigneeOf?: (thread: Thread) => string | undefined;
+		/** Whether you have an unsent draft in the conversation. */
+		hasDraft?: (thread: Thread) => boolean;
 	}
 	let {
 		docs,
@@ -56,6 +58,7 @@
 		view = 'inbox',
 		celebrate = false,
 		assigneeOf,
+		hasDraft,
 	}: Props = $props();
 
 	// Ten minutes of copywriting is the cheapest personality an app can buy.
@@ -301,6 +304,7 @@
 						<div class="line1">
 							{#if t.unread_count > 0}<span class="udot" aria-hidden="true"></span>{/if}
 							<span class="from">{sender(t)}</span>
+							{#if hasDraft?.(t) && t.folder !== 'drafts'}<span class="draft">Draft</span>{/if}
 							{#if t.has_attachments}<span class="clip" aria-hidden="true"><Icon name="paperclip" size={12} /></span>{/if}
 							{#if t.starred}<span class="star" aria-hidden="true"><Icon name="star" size={12} fill /></span>{/if}
 							<span class="time">{fmtTime(t.last_message_at)}</span>
@@ -581,6 +585,13 @@
 			background: var(--dm-accent-soft);
 			box-shadow: none;
 		}
+	}
+	/* You left a reply half-written here. (A thread in Drafts needs no label.) */
+	.draft {
+		flex-shrink: 0;
+		color: var(--color-error, oklch(0.6 0.2 25));
+		font-size: 0.72rem;
+		font-weight: var(--font-weight-semibold, 600);
 	}
 	.time {
 		margin-left: auto;

@@ -67,6 +67,31 @@ describe('DraftAutosaver', () => {
 		expect(calls).toBe(1);
 	});
 
+	it('does not re-save a reopened draft until it changes', async () => {
+		let sig = 'opened';
+		let calls = 0;
+		const saver = new DraftAutosaver(
+			{
+				signature: () => sig,
+				hasContent: () => true,
+				save: async (id) => {
+					calls++;
+					return id ?? 'new';
+				},
+				remove: async () => {},
+			},
+			'draft-1',
+		);
+		saver.markSaved('opened');
+		await saver.tick();
+		await saver.flush();
+		expect(calls).toBe(0);
+		sig = 'edited';
+		await saver.tick();
+		expect(calls).toBe(1);
+		expect(saver.draftId).toBe('draft-1');
+	});
+
 	it('does not save when there is no content', async () => {
 		let calls = 0;
 		const saver = new DraftAutosaver({

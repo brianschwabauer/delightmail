@@ -39,6 +39,13 @@ export class DraftAutosaver {
 		return this.#draftId;
 	}
 
+	/** Record `sig` as already saved: a draft reopened from its row is on the
+	 *  server as it stands, so merely opening it must not write it again (and
+	 *  move its thread in the list). */
+	markSaved(sig: string): void {
+		if (!this.#inFlight) this.#lastSig = sig;
+	}
+
 	/** True while a save is in flight (exposed for tests / callers that care). */
 	get saving(): boolean {
 		return this.#inFlight !== null;

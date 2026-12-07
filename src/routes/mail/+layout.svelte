@@ -154,11 +154,22 @@
 		return () => document.removeEventListener('visibilitychange', reloadWhenHidden);
 	});
 
-	function openCompose(init: ComposeInit = {}) {
+	// The mail page writes where you read: a reply in the conversation, a new
+	// message in the reading pane. It registers itself here while it's mounted;
+	// whatever it can't place (a phone's new message, any other page) gets the dialog.
+	let inlineCompose: ((init: ComposeInit) => boolean) | null = null;
+	function openCompose(init: ComposeInit = {}, opts: { modal?: boolean } = {}) {
+		if (!opts.modal && inlineCompose?.(init)) return;
 		composeInit = init;
 		void loadCompose();
 	}
-	setContext('mail:compose', { open: openCompose });
+	setContext('mail:compose', {
+		open: openCompose,
+		setInline: (handler: ((init: ComposeInit) => boolean) | null) => (inlineCompose = handler),
+		/** What the dialog is editing, so the reader doesn't edit the same draft too. */
+		editing: () =>
+			composeInit ? { thread_id: composeInit.thread_id, draft_id: composeInit.draft_id } : null,
+	});
 
 	// mailto: / share-target land on /compose which redirects here with ?compose=1
 	// (+ to/subject/body). Open the overlay and strip the params from the URL.
@@ -195,6 +206,20 @@
 		void shareSubscription(mailboxes.teams.map((mb) => mb.fetch)).catch(() => {});
 		composeFromUrl();
 		void applyKeyboardOverrides();
+		// Drafts saved before they named their writer: the Drafts view lists your
+		// own, so give the personal mailbox's unclaimed ones to you. Once per device.
+		try {
+			if (!localStorage.getItem('dm-drafts-claimed')) {
+				void mailboxes.personal
+					.fetch('/api/drafts/claim', { method: 'POST' })
+					.then((r) => {
+						if (r.ok) localStorage.setItem('dm-drafts-claimed', '1');
+					})
+					.catch(() => {});
+			}
+		} catch {
+			/* storage blocked — nothing to remember it with; skip */
+		}
 		// Failed sends were silent: the outbox flipped send_status to 'failed'
 		// and broadcast it, but nothing listened. Losing a send silently is the
 		// one thing a mail client must never do.
