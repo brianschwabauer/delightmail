@@ -68,11 +68,18 @@ export function applyThreadActionLocal(db: DbLike, req: ThreadActionRequest): st
 			snooze_until: req.snooze_until,
 		});
 
-		const message_ids = (
-			db.exec(`SELECT id FROM message WHERE thread_id = ?`, thread_id) as Array<{
-				id: string;
-			}>
-		).map((r) => r.id);
+		const rows = db.exec(
+			`SELECT id, COALESCE(is_draft, 0) AS is_draft FROM message WHERE thread_id = ?`,
+			thread_id,
+		) as Array<{ id: string; is_draft: number }>;
+		const message_ids = rows.map((r) => r.id);
+		// Unsent drafts are local only: no provider copy to move, and folder/flag
+		// changes mean nothing to them. Trashing (or spamming) a conversation
+		// discards them; a conversation that was nothing but a draft goes entirely.
+		const draft_ids = rows.filter((r) => r.is_draft).map((r) => r.id);
+		const mail_ids = rows.filter((r) => !r.is_draft).map((r) => r.id);
+		const discards = patch.folder === 'trash' || patch.folder === 'spam';
+		if (discards && draft_ids.length && !mail_ids.length) patch.hard_delete = true;
 
 		if (patch.hard_delete) {
 			// Delete-forever hard-deletes locally after moving to trash on the
@@ -95,6 +102,10 @@ export function applyThreadActionLocal(db: DbLike, req: ThreadActionRequest): st
 			if (patch.label_ids !== undefined) threadUpdate.label_ids = patch.label_ids;
 			if (patch.snoozed_until !== undefined)
 				threadUpdate.snoozed_until = patch.snoozed_until;
+			if (discards && draft_ids.length) {
+				for (const id of draft_ids) ops.push({ delete: { type: 'message', id } });
+				threadUpdate.draft_by = [];
+			}
 			if (Object.keys(threadUpdate).length) {
 				ops.push({ update: { type: 'thread', id: thread_id, data: threadUpdate } });
 			}
@@ -112,7 +123,7 @@ export function applyThreadActionLocal(db: DbLike, req: ThreadActionRequest): st
 			if (patch.mark_unread) messageUpdate.is_read = false;
 			if (patch.starred !== undefined) messageUpdate.is_starred = patch.starred;
 			if (Object.keys(messageUpdate).length) {
-				for (const id of message_ids) {
+				for (const id of mail_ids) {
 					ops.push({ update: { type: 'message', id, data: messageUpdate } });
 				}
 			}

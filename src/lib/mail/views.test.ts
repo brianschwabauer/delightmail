@@ -27,6 +27,10 @@ describe('viewToQuery', () => {
 		}
 	});
 
+	it('lists the signed-in member’s drafts wherever they live', () => {
+		expect(viewToQuery('drafts', { me: 'u1' }).where).toEqual({ draft_by: 'u1' });
+	});
+
 	it('applies an account scope filter when given', () => {
 		const q = viewToQuery('inbox', { account_id: 'acc-1' });
 		expect(q.where).toEqual({ folder: { eq: 'inbox' }, account_ids: 'acc-1' });

@@ -7,7 +7,7 @@ import type { RequestEvent } from '@sveltejs/kit';
 import { DelightError } from '@delightstack/utilities';
 import { renderHTML, renderText } from '@delightstack/editor/render';
 import type { Address } from '#lib/schema.ts';
-import { teamMember } from './teams';
+import { noteAuthor, teamMember } from './teams';
 
 interface SendAttachment {
 	r2_key: string;
@@ -26,6 +26,9 @@ interface SendBody {
 	references?: string[];
 	thread_id?: string;
 	attachments?: SendAttachment[];
+	/** The doc as written, without the signature merged in: what an undone
+	 *  send reopens with, so the signature isn't added a second time. */
+	draft_doc?: unknown;
 }
 
 /** POST /api/send */
@@ -73,7 +76,7 @@ export async function handleSend(event: RequestEvent): Promise<Response> {
 			in_reply_to: body.in_reply_to,
 			references: body.references ?? [],
 			thread_id: body.thread_id,
-			draft_doc: JSON.stringify(body.doc ?? {}),
+			draft_doc: JSON.stringify(body.draft_doc ?? body.doc ?? {}),
 			attachments: attachments.slice(0, 30),
 		} as never,
 		body.identity_id,
@@ -86,7 +89,7 @@ export async function handleSend(event: RequestEvent): Promise<Response> {
 export async function handleUndoSend(event: RequestEvent, messageId: string): Promise<Response> {
 	const db = event.locals.db;
 	if (!db) return DelightError.badRequest('No mailbox').toResponse();
-	const result = await db.undoSend(messageId);
+	const result = await db.undoSend(messageId, noteAuthor(event));
 	return Response.json(result);
 }
 
@@ -101,6 +104,9 @@ export async function handleSaveDraft(event: RequestEvent): Promise<Response> {
 		cc?: Address[];
 		subject?: string;
 		doc?: unknown;
+		thread_id?: string;
+		in_reply_to?: string;
+		references?: unknown;
 	} | null;
 	if (!body?.identity_id) return DelightError.badRequest('Missing identity').toResponse();
 	const result = await db.saveDraft({
@@ -110,8 +116,23 @@ export async function handleSaveDraft(event: RequestEvent): Promise<Response> {
 		cc: body.cc ?? [],
 		subject: body.subject ?? '',
 		doc: JSON.stringify(body.doc ?? {}),
+		thread_id: typeof body.thread_id === 'string' ? body.thread_id : undefined,
+		in_reply_to: typeof body.in_reply_to === 'string' ? body.in_reply_to : undefined,
+		references: Array.isArray(body.references)
+			? body.references.filter((r): r is string => typeof r === 'string').slice(0, 100)
+			: undefined,
+		author: noteAuthor(event),
+		member: teamMember(event),
 	});
 	return Response.json(result);
+}
+
+/** POST /api/drafts/claim — a personal mailbox's owner takes its unclaimed drafts. */
+export async function handleClaimDrafts(event: RequestEvent): Promise<Response> {
+	const db = event.locals.db;
+	const author = noteAuthor(event);
+	if (!db || !author || event.locals.org_is_team) return Response.json({ claimed: 0 });
+	return Response.json(await db.claimDrafts(author.id));
 }
 
 /** DELETE /api/drafts/:id */

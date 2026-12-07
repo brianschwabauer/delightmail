@@ -25,7 +25,7 @@ import {
 import { handleOrgConsolidate } from './orgs';
 import { handleAssign } from './teams';
 import { handleDraftReply, handleThreadActions } from './thread-actions';
-import { handleSend, handleUndoSend, handleSaveDraft, handleDeleteDraft } from './send';
+import { handleSend, handleUndoSend, handleSaveDraft, handleDeleteDraft, handleClaimDrafts } from './send';
 import {
 	handleTriageTest,
 	handleTriageUsage,
@@ -171,6 +171,9 @@ async function route(event: RequestEvent): Promise<Response> {
 	// --- drafts (autosave) ---
 	if (pathname === '/api/drafts' && method === 'POST') {
 		return handleSaveDraft(event);
+	}
+	if (pathname === '/api/drafts/claim' && method === 'POST') {
+		return handleClaimDrafts(event);
 	}
 	if (parts[1] === 'drafts' && parts[2] && method === 'DELETE') {
 		return handleDeleteDraft(event, decodeURIComponent(parts[2]));

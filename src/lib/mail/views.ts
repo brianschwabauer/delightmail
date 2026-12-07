@@ -18,7 +18,7 @@ function folderIs(folder: string) {
 
 export function viewToQuery(
 	view: string,
-	opts: { account_id?: string; term?: string } = {},
+	opts: { account_id?: string; term?: string; me?: string } = {},
 ): ThreadQuery {
 	const account = opts.account_id ? { account_ids: opts.account_id } : {};
 	const base: ThreadQuery = { order: BY_LAST_MESSAGE, limit: 100 };
@@ -43,7 +43,11 @@ export function viewToQuery(
 		case 'sent':
 			return { ...base, where: { ...folderIs('sent'), ...account } };
 		case 'drafts':
-			return { ...base, where: { ...folderIs('drafts'), ...account } };
+			// Your drafts, wherever they are: a reply draft lives in the conversation
+			// it answers (inbox, archive…), a new message in its own Drafts thread.
+			return opts.me
+				? { ...base, where: { draft_by: opts.me, ...account } }
+				: { ...base, where: { ...folderIs('drafts'), ...account } };
 		case 'archive':
 			return { ...base, where: { ...folderIs('archive'), ...account } };
 		case 'spam':

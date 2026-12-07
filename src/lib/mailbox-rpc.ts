@@ -131,8 +131,9 @@ export interface MailboxRpc {
 		member?: TeamActor,
 	): Promise<{ message_id: string }>;
 	/** Cancel a queued send within the undo window. */
-	undoSend(message_id: string): Promise<{ ok: boolean }>;
-	/** Create or update an autosaved draft. */
+	undoSend(message_id: string, author?: TeamActor): Promise<{ ok: boolean }>;
+	/** Create or update an autosaved draft. A reply draft (`thread_id`) is saved
+	 *  into the conversation it answers; anything else gets a thread of its own. */
 	saveDraft(input: {
 		draft_id?: string;
 		identity_id: string;
@@ -140,9 +141,18 @@ export interface MailboxRpc {
 		cc?: Address[];
 		subject: string;
 		doc: string;
+		thread_id?: string;
+		in_reply_to?: string;
+		references?: string[];
+		/** Whoever is writing it (always set by the app). */
+		author?: TeamActor;
+		/** Set in a team mailbox: recorded on the draft so teammates can tell whose it is. */
+		member?: TeamActor;
 	}): Promise<{ draft_id: string; thread_id: string }>;
 	/** Delete a draft message. */
 	deleteDraft(draft_id: string): Promise<{ ok: boolean }>;
+	/** Give drafts saved before `draft_by` existed to this (personal) mailbox's owner. */
+	claimDrafts(user_id: string): Promise<{ claimed: number }>;
 	/** Fetch the newest threads for a folder (server-side, used by SSR/tests). */
 	listThreads(folder: string, limit?: number): Promise<Thread[]>;
 	/** Run the triage test harness against N recent messages without acting. */

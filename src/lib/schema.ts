@@ -163,6 +163,10 @@ export const threadTable = Database.table('thread', (s) => ({
 	// unread_count > 0 and they aren't listed — reading adds them and never
 	// touches unread_count (see teamUnread in #lib/mail/team-state.ts).
 	read_by: s.array(s.string()).keyword().optional(),
+	// Who has an unsent draft in this conversation (auth user ids). A reply draft
+	// lives in the thread it answers, so this is what the Drafts view lists
+	// (each member sees their own) and what puts "Draft" on a list row.
+	draft_by: s.array(s.string()).keyword().optional(),
 }), {
 	indexes: [
 		// Folder views (server-side lists): WHERE folder = ? ORDER BY last_message_at DESC.

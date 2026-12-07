@@ -1035,11 +1035,12 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 	#recountThread(thread_id: string): void {
 		const rows = this.exec(
 			`SELECT COUNT(*) AS n,
+			        SUM(CASE WHEN COALESCE(is_draft, 0) = 1 THEN 1 ELSE 0 END) AS drafts,
 			        SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread,
 			        MAX(is_starred) AS starred
 			 FROM message WHERE thread_id = ?`,
 			thread_id,
-		) as Array<{ n: number; unread: number; starred: number }>;
+		) as Array<{ n: number; drafts: number; unread: number; starred: number }>;
 		const n = rows[0]?.n ?? 0;
 		if (n === 0) {
 			try {
@@ -1051,13 +1052,14 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 		}
 		const newest = this.exec(
 			`SELECT folder FROM message
-			 WHERE thread_id = ? AND folder NOT IN ('sent', 'drafts')
+			 WHERE thread_id = ? AND folder NOT IN ('sent', 'drafts') AND COALESCE(is_draft, 0) = 0
 			 ORDER BY date DESC LIMIT 1`,
 			thread_id,
 		) as Array<{ folder: string }>;
 		try {
 			const update: Record<string, unknown> = {
-				message_count: n,
+				// An unsent reply draft sits in the thread but isn't mail yet.
+				message_count: n - (rows[0]?.drafts ?? 0),
 				unread_count: rows[0]?.unread ?? 0,
 				starred: !!rows[0]?.starred,
 			};
@@ -1471,8 +1473,11 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 
 	/**
 	 * Create or update an autosaved draft. Drafts are message rows
-	 * (is_draft=true, folder=drafts) in a standalone thread; the client autosaves
-	 * every 3s and deletes on send.
+	 * (is_draft=true, folder=drafts). A reply draft is saved into the
+	 * conversation it answers (so the reader can show it under the mail it
+	 * replies to) without touching that thread's subject, snippet or position;
+	 * a new message gets a standalone thread in Drafts. The thread's `draft_by`
+	 * names who has a draft in it. The client autosaves and deletes on send.
 	 */
 	async saveDraft(input: {
 		draft_id?: string;
@@ -1481,6 +1486,11 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 		cc?: { name?: string; email?: string }[];
 		subject: string;
 		doc: string;
+		thread_id?: string;
+		in_reply_to?: string;
+		references?: string[];
+		author?: TeamActor;
+		member?: TeamActor;
 	}): Promise<{ draft_id: string; thread_id: string }> {
 		const identity = this.get('identity', input.identity_id) as {
 			id: string;
@@ -1490,6 +1500,13 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 		};
 		const now = Date.now();
 		const snippet = (input.subject || '(no subject)').slice(0, 120);
+		const references = (input.references ?? []).filter(
+			(r): r is string => typeof r === 'string' && r.length > 0,
+		);
+		const threading = {
+			in_reply_to: input.in_reply_to || undefined,
+			references,
+		};
 
 		if (input.draft_id) {
 			let msg: Message | undefined;
@@ -1504,33 +1521,58 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 					to: input.to,
 					cc: input.cc,
 					draft_doc: input.doc,
+					identity_email: identity.email,
+					from: { name: identity.name, email: identity.email },
+					...(input.in_reply_to ? threading : {}),
 				} as never);
-				this.update('thread', msg.thread_id, {
-					subject: input.subject || '(no subject)',
-					snippet,
-					last_message_at: now,
-				} as never);
-				return { draft_id: String(input.draft_id), thread_id: String(msg.thread_id) };
+				const thread_id = String(msg.thread_id);
+				// Only a draft's own thread mirrors it; a conversation it replies to
+				// keeps its subject, snippet and place in the list.
+				if (this.#onlyDrafts(thread_id)) {
+					this.update('thread', thread_id, {
+						subject: input.subject || '(no subject)',
+						snippet,
+						participants: input.to,
+						participant_text: input.to.map((a) => a.email).join(', '),
+						last_message_at: now,
+					} as never);
+				}
+				this.#addDraftBy(thread_id, input.author);
+				return { draft_id: String(input.draft_id), thread_id };
 			}
 		}
 
-		const thread = this.create('thread', {
-			subject: input.subject || '(no subject)',
-			subject_normalized: input.subject.toLowerCase(),
-			snippet,
-			participants: input.to,
-			participant_text: input.to.map((a) => a.email).join(', '),
-			account_ids: [identity.account_id],
-			message_count: 1,
-			folder: 'drafts',
-			last_message_at: now,
-		} as never) as Thread;
+		let thread_id: string | undefined;
+		if (input.thread_id) {
+			try {
+				this.get('thread', input.thread_id);
+				thread_id = input.thread_id;
+			} catch {
+				/* the conversation is gone — the draft gets its own thread */
+			}
+		}
+		if (!thread_id) {
+			const thread = this.create('thread', {
+				subject: input.subject || '(no subject)',
+				subject_normalized: input.subject.toLowerCase(),
+				snippet,
+				participants: input.to,
+				participant_text: input.to.map((a) => a.email).join(', '),
+				account_ids: [identity.account_id],
+				message_count: 0,
+				folder: 'drafts',
+				last_message_at: now,
+				draft_by: input.author ? [input.author.id] : [],
+			} as never) as Thread;
+			thread_id = String(thread.id);
+		}
 		const rfc822 = `<draft-${crypto.randomUUID()}@${identity.email.split('@')[1] ?? 'delightmail.local'}>`;
 		const msg = this.create('message', {
-			thread_id: thread.id,
+			thread_id,
 			account_id: identity.account_id,
 			identity_email: identity.email,
 			rfc822_message_id: rfc822,
+			...threading,
 			from: { name: identity.name, email: identity.email },
 			to: input.to,
 			cc: input.cc,
@@ -1541,8 +1583,64 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 			is_draft: true,
 			is_outbound: true,
 			folder: 'drafts',
+			...(input.member ? { sent_by: { id: input.member.id, name: input.member.name } } : {}),
 		} as never) as Message;
-		return { draft_id: String(msg.id), thread_id: String(thread.id) };
+		this.#addDraftBy(thread_id, input.author);
+		return { draft_id: String(msg.id), thread_id };
+	}
+
+	/** Whether every message in the thread is a draft (a new message's own thread). */
+	#onlyDrafts(thread_id: string): boolean {
+		const rows = this.exec(
+			`SELECT COUNT(*) AS n FROM message WHERE thread_id = ? AND COALESCE(is_draft, 0) = 0`,
+			thread_id,
+		) as Array<{ n: number }>;
+		return (rows[0]?.n ?? 0) === 0;
+	}
+
+	#addDraftBy(thread_id: string, author?: TeamActor): void {
+		if (!author) return;
+		try {
+			const t = this.get('thread', thread_id) as Thread;
+			const now = (t.draft_by as string[] | null | undefined) ?? [];
+			if (now.includes(author.id)) return;
+			this.update('thread', thread_id, { draft_by: [...now, author.id] } as never);
+		} catch {
+			/* thread gone */
+		}
+	}
+
+	/** Re-derive `draft_by` from the drafts left in a thread. In a team each
+	 *  draft names its author (sent_by); a personal mailbox has one author, so
+	 *  it only matters whether any draft is left. */
+	#syncDraftBy(thread_id: string): void {
+		let t: Thread;
+		try {
+			t = this.get('thread', thread_id) as Thread;
+		} catch {
+			return;
+		}
+		const drafts = (
+			this.exec(
+				`SELECT id FROM message WHERE thread_id = ? AND COALESCE(is_draft, 0) = 1`,
+				thread_id,
+			) as Array<{ id: string }>
+		).map((r) => {
+			try {
+				return this.get('message', r.id) as Message;
+			} catch {
+				return null;
+			}
+		});
+		const current = (t.draft_by as string[] | null | undefined) ?? [];
+		let next: string[];
+		if (!drafts.length) next = [];
+		else {
+			const authors = drafts.map((m) => m?.sent_by?.id).filter((id): id is string => !!id);
+			next = authors.length ? [...new Set(authors)] : current;
+		}
+		if (next.length === current.length && next.every((id) => current.includes(id))) return;
+		this.update('thread', thread_id, { draft_by: next } as never);
 	}
 
 	async deleteDraft(draft_id: string): Promise<{ ok: boolean }> {
@@ -1553,7 +1651,7 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 			return { ok: false };
 		}
 		if (!msg.is_draft) return { ok: false };
-		const thread_id = msg.thread_id;
+		const thread_id = String(msg.thread_id);
 		try {
 			this.delete('message', draft_id);
 		} catch {
@@ -1569,8 +1667,33 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 			} catch {
 				/* ignore */
 			}
+		} else {
+			this.#syncDraftBy(thread_id);
 		}
 		return { ok: true };
+	}
+
+	/**
+	 * Drafts saved before `draft_by` existed name nobody, so the Drafts view
+	 * (which lists your own) can't see them. A personal mailbox has one owner:
+	 * hand them all to it. Cheap and idempotent — only unclaimed threads change.
+	 */
+	async claimDrafts(user_id: string): Promise<{ claimed: number }> {
+		const rows = this.exec(
+			`SELECT DISTINCT thread_id FROM message WHERE COALESCE(is_draft, 0) = 1 LIMIT 500`,
+		) as Array<{ thread_id: string }>;
+		let claimed = 0;
+		for (const { thread_id } of rows) {
+			try {
+				const t = this.get('thread', thread_id) as Thread;
+				if (((t.draft_by as string[] | null | undefined) ?? []).length) continue;
+				this.update('thread', thread_id, { draft_by: [user_id] } as never);
+				claimed++;
+			} catch {
+				/* orphan draft row — leave it */
+			}
+		}
+		return { claimed };
 	}
 
 	/** Called by SyncEngine after a successful/failed transport send. */
@@ -1594,7 +1717,7 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 		});
 	}
 
-	async undoSend(message_id: string): Promise<{ ok: boolean }> {
+	async undoSend(message_id: string, author?: TeamActor): Promise<{ ok: boolean }> {
 		const rows = this.exec(
 			`SELECT id, not_before FROM outbox WHERE message_id = ? LIMIT 1`,
 			message_id,
@@ -1615,6 +1738,24 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 				is_draft: true,
 				send_status: undefined,
 			} as never);
+			// Back to a draft: it stops counting as mail and shows as yours again.
+			// Sending moved the thread up and showed this text as its snippet; put
+			// both back to the newest real message.
+			const thread_id = String(msg.thread_id);
+			const t = this.get('thread', thread_id) as Thread;
+			const prev = this.exec(
+				`SELECT preview, date FROM message
+				 WHERE thread_id = ? AND COALESCE(is_draft, 0) = 0
+				 ORDER BY date DESC LIMIT 1`,
+				thread_id,
+			) as Array<{ preview: string | null; date: number }>;
+			this.update('thread', thread_id, {
+				message_count: Math.max(0, ((t.message_count as number) ?? 1) - 1),
+				...(prev[0]
+					? { last_message_at: prev[0].date, snippet: (prev[0].preview ?? '').slice(0, 120) }
+					: {}),
+			} as never);
+			this.#addDraftBy(thread_id, author);
 		} catch {
 			/* ignore */
 		}

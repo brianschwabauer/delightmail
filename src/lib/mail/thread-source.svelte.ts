@@ -101,7 +101,7 @@ export class ThreadSource {
 
 		this.results = db.list('thread', () => {
 			const { searching, parsed, scope, view } = this.#state();
-			if (!searching) return viewToQuery(view);
+			if (!searching) return viewToQuery(view, { me: this.#me || undefined });
 			const q = viewToQuery(scope === 'all' ? 'search' : view);
 			const where: Record<string, unknown> = { ...(q.where ?? {}) };
 			if (parsed.folder) where.folder = { eq: parsed.folder };
