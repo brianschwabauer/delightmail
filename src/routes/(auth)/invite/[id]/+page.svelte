@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { freshNavigate } from '#lib/fresh-navigate.ts';
 	import { Button, Callout } from '@delightstack/components';
 
 	const { data } = $props();
@@ -23,7 +24,7 @@
 			}
 			// A full load: the new session carries the team, and the mail layout opens
 			// one local database per mailbox when it starts.
-			window.location.href = '/mail/inbox';
+			await freshNavigate('/mail/inbox');
 		} catch (err) {
 			error = (err as Error).message;
 			busy = false;

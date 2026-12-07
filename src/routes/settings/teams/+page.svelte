@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { freshNavigate } from '#lib/fresh-navigate.ts';
 	import { Button, Input, List, ListItem, toast } from '@delightstack/components';
 	import Icon from '#lib/components/Icon.svelte';
 	import { ROLE_LABEL, roleOf } from '#lib/teams.ts';
@@ -23,7 +24,7 @@
 			if (!res.ok || !body.org_id) throw new Error(body.message || 'Could not create the team.');
 			// A full load: the new session carries the team, and the app opens one
 			// local database per mailbox when it starts.
-			window.location.href = `/settings/teams/${encodeURIComponent(body.org_id)}`;
+			await freshNavigate(`/settings/teams/${encodeURIComponent(body.org_id)}`);
 		} catch (err) {
 			toast((err as Error).message);
 			creating = false;

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { freshNavigate } from '#lib/fresh-navigate.ts';
 	import { invalidateAll } from '$app/navigation';
 	import { Button, ButtonGroup, Input, toast } from '@delightstack/components';
 	import AccountsManager from '#lib/components/AccountsManager.svelte';
@@ -33,7 +34,7 @@
 		try {
 			await call('', 'PATCH', { name });
 			// The name rides in the session (and the rail reads it from there).
-			window.location.reload();
+			await freshNavigate(window.location.href);
 		} catch (err) {
 			toast((err as Error).message);
 			renaming = false;
@@ -92,7 +93,7 @@
 		try {
 			if (team.role === 'owner') await call('', 'DELETE');
 			else await call(`/members/${encodeURIComponent(data.me)}`, 'DELETE');
-			window.location.href = '/settings/teams';
+			await freshNavigate('/settings/teams');
 		} catch (err) {
 			toast((err as Error).message);
 			leaving = false;
