@@ -1064,7 +1064,7 @@
 			return [];
 		}
 	}
-	async function reply(kind: 'reply' | 'reply_all' | 'forward') {
+	async function reply(kind: 'reply' | 'reply_all' | 'forward', message_id?: string) {
 		// Target the thread actually on screen in the reader (openId) — the reading
 		// pane's Reply/Forward buttons act on what's open, and a deep-link or a
 		// re-sorted list can leave the cursor pointing elsewhere.
@@ -1073,9 +1073,12 @@
 		// The reader's messages pick WHICH message to answer (date-ASC, so the last
 		// non-draft is the latest); only query when replying to a thread that isn't
 		// the one on screen.
+		// The reader can also name one message (its per-message Reply).
 		const loaded =
 			openId && String(t.id) === openId
-				? openMessages.findLast((mm) => !mm.is_draft) ?? null
+				? ((message_id ? openMessages.find((mm) => String(mm.id) === message_id) : null) ??
+					openMessages.findLast((mm) => !mm.is_draft) ??
+					null)
 				: null;
 		const sparse = loaded ?? (await latestMessage(String(t.id)));
 		if (!sparse) return;
@@ -1571,6 +1574,8 @@
 				}}
 				onReply={reply}
 				onAct={act}
+				onSnooze={openSnooze}
+				onMove={openMove}
 				onBack={() => {
 					commit(null);
 					focus.set('list');

@@ -1,15 +1,21 @@
 <script lang="ts">
-	import { onDestroy, untrack } from 'svelte';
-	import { Avatar, Button, Popover, toast } from '@delightstack/components';
+	import { onDestroy, tick, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
+	import { Avatar, Button, Expand, List, ListItem, toast } from '@delightstack/components';
 	import { ripple } from '@delightstack/utilities';
 	import Icon from './Icon.svelte';
 	import Hint from './Hint.svelte';
 	import Sender from './Sender.svelte';
+	import { verifiedAvatarUrl } from '#lib/mail/avatar.svelte.ts';
 	import type { MailDatabaseClient } from '#lib/clients.ts';
 	import type { Message, Thread } from '#lib/schema.ts';
 	import type { ThreadActionName } from '#lib/mail/actions.ts';
 	import { docToText } from '#lib/mail/compose.ts';
-	import { threadSenderLabel, parseParticipantText } from '#lib/mail/participants.ts';
+	import {
+		threadSenderLabel,
+		threadParticipants,
+		parseParticipantText,
+	} from '#lib/mail/participants.ts';
 	import { useScope } from '#lib/mail/scope.svelte.ts';
 	import { warmMessages, rememberMessages } from '#lib/mail/warm-threads.ts';
 	import MessageBody from './MessageBody.svelte';
@@ -34,8 +40,13 @@
 		/** Surfaces the loaded messages of the open thread so the page can reply/
 		 *  forward from data already in hand — no extra round-trip that could hang. */
 		onDocs?: (messages: Message[]) => void;
-		onReply?: (kind: 'reply' | 'reply_all' | 'forward') => void;
+		/** Reply/forward; `message_id` answers that message instead of the latest. */
+		onReply?: (kind: 'reply' | 'reply_all' | 'forward', message_id?: string) => void;
 		onAct?: (action: ThreadActionName, opts?: { folder?: string }) => void;
+		/** Open the page's snooze chord menu for this thread. */
+		onSnooze?: () => void;
+		/** Open the page's "Move to…" picker for this thread. */
+		onMove?: () => void;
 		/** Resume the previewed draft in the compose overlay (Drafts folder). */
 		onEditDraft?: () => void;
 		/** Mobile: the reader is a full-screen push — this closes it (back arrow). */
@@ -67,6 +78,8 @@
 		onDocs,
 		onReply,
 		onAct,
+		onSnooze,
+		onMove,
 		onEditDraft,
 		onBack,
 		onReady,
@@ -272,7 +285,8 @@
 	$effect(() => {
 		onDocs?.(docs);
 	});
-	const latestId = $derived(docs.length ? docs[docs.length - 1].id : null);
+	const latestDoc = $derived(docs.length ? docs[docs.length - 1] : null);
+	const latestId = $derived(latestDoc?.id ?? null);
 	/** Message ids whose body is undesigned mail — rendered without the card. */
 	let bareBodies = $state<Record<string, boolean>>({});
 	/** Bodies painted for the thread currently in this reader (MessageBody
@@ -364,8 +378,8 @@
 	const bodyPainted = $derived(
 		showMessages &&
 			(isDraft ||
-				!latestId ||
-				!isExpanded(String(latestId)) ||
+				!latestDoc ||
+				!isExpanded(latestDoc) ||
 				(painted.thread === String(threadId) && !!painted.ids[String(latestId)])),
 	);
 	// Safety valve: a body frame that never reports painting must not leave the
@@ -392,29 +406,246 @@
 		return (list ?? []).map((a) => a.name || a.email).filter(Boolean).join(', ');
 	}
 
-	// Expansion: latest message open by default, plus explicit user toggles.
-	// Reset the overrides when the open thread changes (untracked to avoid loops).
+	// Expansion: a message opens by default when it's the latest, was unread when
+	// the thread opened, or is short enough that its snippet would be the whole
+	// message anyway. Explicit toggles override that. Everything resets when the
+	// open thread changes (untracked to avoid loops).
 	let overrides = $state<Map<string, boolean>>(new Map());
+	/** Messages toggled at least once in this thread: their body stays mounted
+	 *  while collapsed, so the close can animate. */
+	const everOpened = new SvelteSet<string>();
+	/** Older messages folded into an "N older messages" row until it's clicked. */
+	let unstacked = $state(false);
 	let currentThread = $state<string | null>(null);
+	let wasOnScreen = false;
 	$effect(() => {
 		const t = threadId;
-		if (t !== untrack(() => currentThread)) {
-			untrack(() => {
-				currentThread = t;
-				overrides = new Map();
-				painted = { thread: null, ids: {} };
-			});
-		}
+		const on = onScreen;
+		const changed = t !== untrack(() => currentThread);
+		// The page keeps the previous thread loaded in its hidden slot, so going
+		// back to it swaps this same reader in again. That is a fresh open too:
+		// new unread mail, fresh expansion and scroll, mark-read again. (Painted
+		// state stays: the frames are still there.)
+		const reappeared = on && !wasOnScreen && !changed;
+		wasOnScreen = on;
+		if (!changed && !reappeared) return;
+		untrack(() => {
+			currentThread = t;
+			overrides = new Map();
+			everOpened.clear();
+			unstacked = false;
+			scrolledFor = null;
+			if (changed) painted = { thread: null, ids: {} };
+			else {
+				unreadAtOpen = { thread: null, ids: new Set() };
+				markedThread = null;
+			}
+		});
 	});
 
-	function isExpanded(id: string): boolean {
-		return overrides.has(id) ? overrides.get(id)! : id === latestId;
+	/**
+	 * Which messages were unread when this thread's messages first arrived. The
+	 * reader marks them read a moment after showing them; without the snapshot
+	 * they'd fold shut again the instant that lands.
+	 */
+	let unreadAtOpen = $state<{ thread: string | null; ids: Set<string> }>({
+		thread: null,
+		ids: new Set(),
+	});
+	$effect(() => {
+		const tid = threadId ? String(threadId) : null;
+		if (!tid || !ready) return;
+		// Tracked on purpose: a reader coming back on screen clears the snapshot,
+		// and this must run again to retake it.
+		if (unreadAtOpen.thread === tid) return;
+		const ids = new Set(docs.filter((m) => !m.is_read && !m.is_draft).map((m) => String(m.id)));
+		untrack(() => (unreadAtOpen = { thread: tid, ids }));
+	});
+	function wasUnread(id: string): boolean {
+		return unreadAtOpen.thread === String(threadId) && unreadAtOpen.ids.has(id);
 	}
-	function toggle(id: string) {
+	/** `preview` is the first 160 characters of the quote-stripped excerpt (mime.ts
+	 *  PREVIEW_CHARS): shorter than that, it IS the whole new text. */
+	const PREVIEW_CHARS = 160;
+	function isShort(m: Message): boolean {
+		const p = m.preview ?? '';
+		return p.length > 0 && p.length < PREVIEW_CHARS;
+	}
+	function expandedByDefault(m: Message): boolean {
+		const id = String(m.id);
+		return id === String(latestId) || wasUnread(id) || isShort(m);
+	}
+	function isExpanded(m: Message): boolean {
+		const id = String(m.id);
+		return overrides.has(id) ? overrides.get(id)! : expandedByDefault(m);
+	}
+	function toggle(m: Message) {
+		const id = String(m.id);
 		const next = new Map(overrides);
-		next.set(id, !isExpanded(id));
+		next.set(id, !isExpanded(m));
 		overrides = next;
+		everOpened.add(id);
 	}
+
+	// --- Stacking ---
+	// A long thread keeps its first message and its last two in view and folds
+	// the read, collapsed run between them into one "N older messages" row, so
+	// the latest message is on the first screen. Membership depends only on the
+	// defaults (never on toggles), so opening a message never moves it between
+	// the stack and the flow (which would remount its body frame).
+	const STACK_MIN_THREAD = 5;
+	type Segment = { kind: 'msg'; m: Message } | { kind: 'stack'; key: string; msgs: Message[] };
+	const segments = $derived.by((): Segment[] => {
+		const n = docs.length;
+		const out: Segment[] = [];
+		let run: Message[] = [];
+		const flush = () => {
+			if (run.length >= 2) out.push({ kind: 'stack', key: String(run[0].id), msgs: run });
+			else for (const m of run) out.push({ kind: 'msg', m });
+			run = [];
+		};
+		docs.forEach((m, i) => {
+			if (n >= STACK_MIN_THREAD && i > 0 && i < n - 2 && !expandedByDefault(m)) run.push(m);
+			else {
+				flush();
+				out.push({ kind: 'msg', m });
+			}
+		});
+		flush();
+		return out;
+	});
+	/** Distinct sender names in a folded run, for the stack row's second line. */
+	function stackSenders(msgs: Message[]): string {
+		return [...new Set(msgs.map((m) => who(m)))].join(', ');
+	}
+
+	// --- Full rows (recipients, receiving address) ---
+	// The local index carries sparse message rows: no to/cc, no identity_email.
+	// Once a thread is on screen, fetch its full rows once so each message can say
+	// who it went to. Until they arrive the "to" line holds its space with a shimmer.
+	let fullRows = $state<{ thread: string | null; byId: Map<string, Message>; failed: boolean }>({
+		thread: null,
+		byId: new Map(),
+		failed: false,
+	});
+	$effect(() => {
+		const tid = threadId ? String(threadId) : null;
+		if (!tid || !onScreen || !showMessages) return;
+		if (untrack(() => fullRows.thread) === tid) return;
+		untrack(() => {
+			fullRows = { thread: tid, byId: new Map(), failed: false };
+			void loadFullRows(tid);
+		});
+	});
+	async function loadFullRows(tid: string) {
+		try {
+			const res = (await db
+				.list('message', {
+					where: { thread_id: { eq: tid } },
+					sparse: false,
+					limit: 200,
+				} as never)
+				.load()) as unknown as { hits?: Array<{ document?: Message }> };
+			const rows = (res.hits ?? []).map((h) => h.document).filter((m): m is Message => m != null);
+			if (fullRows.thread === tid)
+				fullRows = { thread: tid, byId: new Map(rows.map((r) => [String(r.id), r])), failed: false };
+		} catch {
+			if (fullRows.thread === tid) fullRows = { ...fullRows, failed: true };
+		}
+	}
+	function fullRow(m: Message): Message | undefined {
+		return fullRows.thread === String(threadId) ? fullRows.byId.get(String(m.id)) : undefined;
+	}
+	function isSelf(email: string | null | undefined, m?: Message): boolean {
+		const e = (email ?? '').toLowerCase();
+		if (!e) return false;
+		if (scope.selfEmails.some((s) => s.toLowerCase() === e)) return true;
+		if (m?.identity_email && m.identity_email.toLowerCase() === e) return true;
+		const domain = e.split('@')[1];
+		return !!domain && scope.selfDomains.some((d) => d.toLowerCase() === domain);
+	}
+	function names(list: Message['to'], m: Message): string {
+		return (list ?? [])
+			.map((a) => (isSelf(a.email, m) ? 'me' : a.name || a.email))
+			.filter(Boolean)
+			.join(', ');
+	}
+	/** "to me, Dad · cc Sarah" from the full row; null while it's still loading. */
+	function recipientLine(m: Message): string | null {
+		const row = fullRow(m) ?? (m.to?.length ? m : undefined);
+		if (!row) return fullRows.failed ? '' : null;
+		const to = names(row.to, row);
+		const cc = names(row.cc, row);
+		return [to && `to ${to}`, cc && `cc ${cc}`].filter(Boolean).join(' · ');
+	}
+
+	// --- Reply split button ---
+	type ReplyKind = 'reply' | 'reply_all' | 'forward';
+	const REPLY_ORDER: ReplyKind[] = ['reply', 'reply_all', 'forward'];
+	const REPLY_KINDS: Record<
+		ReplyKind,
+		{ label: string; key: string; icon: 'reply' | 'reply-all' | 'forward' }
+	> = {
+		reply: { label: 'Reply', key: 'r', icon: 'reply' },
+		reply_all: { label: 'Reply all', key: 'R', icon: 'reply-all' },
+		forward: { label: 'Forward', key: 'w', icon: 'forward' },
+	};
+	/** Reply all when anyone besides the sender and me is on the thread. */
+	const replyDefault = $derived.by((): ReplyKind => {
+		const others = new Set(
+			threadParticipants(previewThread ?? {})
+				.map((p) => (p.email ?? '').toLowerCase())
+				.filter((e) => e && !isSelf(e)),
+		);
+		return others.size > 1 ? 'reply_all' : 'reply';
+	});
+
+	// --- Header meta ---
+	/** The account the thread arrived in: only worth naming with 2+ accounts. */
+	const threadAccount = $derived.by(() => {
+		if (scope.accounts.length < 2) return null;
+		const ids = (previewThread?.account_ids as string[] | undefined) ??
+			(docs[0]?.account_id ? [String(docs[0].account_id)] : []);
+		const acc = scope.accounts.find((a) => ids.includes(a.id));
+		if (!acc) return null;
+		// The address it was actually delivered to beats the account's label.
+		const inbound = docs.findLast((m) => !m.is_outbound);
+		const received = inbound ? fullRow(inbound)?.identity_email : undefined;
+		return {
+			color: acc.color,
+			text: received || (acc.detail ? `${acc.label} ${acc.detail}` : acc.label),
+		};
+	});
+	const messageCount = $derived(
+		showMessages ? docs.length : Number(previewThread?.message_count ?? 0),
+	);
+	/** The header's subject block height: the sticky header slides up by it, so
+	 *  only the action row stays pinned once you scroll. */
+	let titleH = $state(0);
+	let headH = $state(0);
+
+	// --- Scroll to the first unread message ---
+	let articleEl = $state<HTMLElement>();
+	let scrolledFor: string | null = null;
+	$effect(() => {
+		const tid = threadId ? String(threadId) : null;
+		if (!tid || !onScreen || veiled || !showMessages) return;
+		// Wait for this visit's unread snapshot.
+		if (unreadAtOpen.thread !== tid) return;
+		if (scrolledFor === tid) return;
+		scrolledFor = tid;
+		const first = untrack(() => docs.find((m) => wasUnread(String(m.id))));
+		// All new, or only the first is: the top is already the right place.
+		if (!first || String(first.id) === String(untrack(() => docs[0]?.id))) return;
+		const id = String(first.id);
+		// After this update settles, so it lands after the page's own reset-to-top
+		// for the swap. (Not rAF: it never fires in a hidden tab.)
+		void tick().then(() =>
+			articleEl
+				?.querySelector(`[data-mid="${CSS.escape(id)}"]`)
+				?.scrollIntoView({ block: 'start', behavior: 'instant' }),
+		);
+	});
 
 	// Mark unread messages read on open. Guarded to run once per thread so the
 	// save→re-query→effect cycle can't thrash the reactive engine.
@@ -475,11 +706,6 @@
 	function whoEmail(m: Message): string | undefined {
 		return m.from?.email ?? parseParticipantText(m.from_text)[0]?.email ?? undefined;
 	}
-	/** Empty when the recipients aren't loaded — better to omit the line than to
-	 *  assert "to me" for a message that might be a cc or a list. */
-	function recipients(m: Message): string {
-		return m.to?.map((t) => t.name || t.email).filter(Boolean).join(', ') ?? '';
-	}
 	/**
 	 * `body_keys` is not indexed either, so it is absent on every message that came
 	 * from a search hit rather than a local write — reading `body_keys.html` there
@@ -490,8 +716,29 @@
 	function hasHtmlBody(m: Message): boolean {
 		return m.body_keys ? !!m.body_keys.html : true;
 	}
+	/** Full date and time, for the date's tooltip. */
 	function fmt(ts: number): string {
 		return ts ? new Date(ts).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
+	}
+	/** The list's scannable format: time today, "Yesterday", weekday this week,
+	 *  else month and day (with the year once it isn't this year's). */
+	function fmtShort(ts: number): string {
+		if (!ts) return '';
+		const d = new Date(ts);
+		const now = new Date();
+		if (d.toDateString() === now.toDateString())
+			return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+		const yst = new Date(now);
+		yst.setDate(now.getDate() - 1);
+		const time = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+		if (d.toDateString() === yst.toDateString()) return `Yesterday, ${time}`;
+		if (now.getTime() - ts < 6 * 864e5)
+			return `${d.toLocaleDateString(undefined, { weekday: 'short' })}, ${time}`;
+		return d.toLocaleDateString(undefined, {
+			month: 'short',
+			day: 'numeric',
+			year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric',
+		});
 	}
 </script>
 
@@ -511,7 +758,7 @@
 		<p class="ph-sub">Pick a message with <kbd>↵</kbd> or <kbd>→</kbd>. Move with <kbd>j</kbd>&nbsp;<kbd>k</kbd>.</p>
 	</div>
 {:else if isDraft}
-	<article class="thread" aria-busy={!showMessages}>
+	<article class="thread draft" aria-busy={!showMessages}>
 		<header class="thread-head">
 			<div class="head-col">
 				<div class="subject-row">
@@ -559,51 +806,144 @@
 		</section>
 	</article>
 {:else}
-	<article class="thread" aria-busy={!showMessages}>
-		<header class="thread-head">
+	<article
+		class="thread"
+		aria-busy={!showMessages}
+		bind:this={articleEl}
+		style:--title-h="{titleH}px"
+		style:--head-h="{headH}px">
+		<!-- Sticky, but offset by the subject block's height: once you scroll, the
+		     subject slides away and only the action row stays pinned. -->
+		<header class="thread-head" bind:clientHeight={headH}>
 			<div class="head-col">
-				<div class="subject-row">
-					{#if onBack}
-						<button class="backbtn" onclick={onBack} aria-label="Back to list">
-							<Icon name="arrow-left" size={20} />
-						</button>
-					{/if}
-					{#if headStarred}<span class="star" title="Starred"><Icon name="star" size={18} fill /></span>{/if}
-					<h1 class="subject">{headSubject}</h1>
-					{#if onReply || onAct}
-						<!-- Icon-only cluster on the subject line — the labels live in the
-						     hover hints (with their key chips), so the header stays one calm
-						     row instead of a second row of labelled buttons. -->
-						<div class="actions">
-							{#if onReply}
-								<Hint label="Reply" keys={['r']}>
-									<Button size="0" transparent aria-label="Reply" onclick={() => onReply('reply')}><Icon name="reply" size={16} /></Button>
-								</Hint>
-								<Hint label="Reply all" keys={['R']}>
-									<Button size="0" transparent aria-label="Reply all" onclick={() => onReply('reply_all')}><Icon name="reply-all" size={16} /></Button>
-								</Hint>
-								<Hint label="Forward" keys={['w']}>
-									<Button size="0" transparent aria-label="Forward" onclick={() => onReply('forward')}><Icon name="forward" size={16} /></Button>
-								</Hint>
+				<div class="title-block" bind:clientHeight={titleH}>
+					<div class="subject-row">
+						{#if onBack}
+							<button class="backbtn" onclick={onBack} aria-label="Back to list">
+								<Icon name="arrow-left" size={20} />
+							</button>
+						{/if}
+						<h1 class="subject">{headSubject}</h1>
+						{#if onAct}
+							<Hint label={headStarred ? 'Unstar' : 'Star'} keys={['s']}>
+								<Button
+									size="0"
+									transparent
+									icon
+									class="star-toggle {headStarred ? 'on' : ''}"
+									aria-label={headStarred ? 'Unstar' : 'Star'}
+									aria-pressed={headStarred}
+									onclick={() => onAct(headStarred ? 'unstar' : 'star')}>
+									<Icon name="star" size={18} fill={headStarred} />
+								</Button>
+							</Hint>
+						{:else if headStarred}
+							<span class="star" title="Starred"><Icon name="star" size={18} fill /></span>
+						{/if}
+					</div>
+					{#if threadAccount || messageCount > 1}
+						<div class="head-meta">
+							{#if threadAccount}
+								<span class="acct">
+									<span class="dot" style:background={threadAccount.color}></span>
+									{threadAccount.text}
+								</span>
 							{/if}
-							{#if onAct}
-								<span class="tb-gap"></span>
-								{#if folder === 'archive'}
-									<Hint label="Unarchive" keys={['a']}>
-										<Button size="0" transparent aria-label="Unarchive" onclick={() => onAct('move', { folder: 'inbox' })}><Icon name="inbox" size={16} /></Button>
-									</Hint>
-								{:else}
-									<Hint label="Archive" keys={['a']}>
-										<Button size="0" transparent aria-label="Archive" onclick={() => onAct('archive')}><Icon name="archive" size={16} /></Button>
-									</Hint>
-								{/if}
-								<Hint label="Trash" keys={['d']}>
-									<Button size="0" transparent aria-label="Trash" onclick={() => onAct('trash')}><Icon name="trash" size={16} /></Button>
-								</Hint>
+							{#if messageCount > 1}
+								<span>{messageCount} messages</span>
 							{/if}
 						</div>
 					{/if}
 				</div>
+				{#if onReply || onAct}
+					<div class="toolbar" role="toolbar" aria-label="Conversation actions">
+						{#if onReply}
+							<!-- One split button: the likely answer on the face (Reply all when
+							     others are on the thread), the other two behind the chevron. -->
+							{@const main = REPLY_KINDS[replyDefault]}
+							<Hint label={main.label} keys={[main.key]}>
+								<Button
+									size="00"
+									dense
+									pill
+									translucent
+									popover_placement="bottom-start"
+									popover_close_on_inside_click
+									onclick={() => onReply(replyDefault)}>
+									<Icon name={main.icon} size={15} /><span class="pill-label">{main.label}</span>
+									{#snippet dropdown()}
+										<List>
+											{#each REPLY_ORDER.filter((k) => k !== replyDefault) as kind (kind)}
+												<ListItem onclick={() => onReply(kind)}>
+													<span class="menu-row">
+														<span class="menu-label"><Icon name={REPLY_KINDS[kind].icon} size={15} />{REPLY_KINDS[kind].label}</span>
+														<kbd>{REPLY_KINDS[kind].key}</kbd>
+													</span>
+												</ListItem>
+											{/each}
+										</List>
+									{/snippet}
+								</Button>
+							</Hint>
+						{/if}
+						{#if onAct}
+							{#if onReply}<span class="tb-gap"></span>{/if}
+							{#if folder === 'archive'}
+								<Hint label="Move to Inbox" keys={['a']}>
+									<Button size="00" dense pill translucent class="neutral" onclick={() => onAct('move', { folder: 'inbox' })}>
+										<Icon name="inbox" size={15} /><span class="pill-label">Unarchive</span>
+									</Button>
+								</Hint>
+							{:else}
+								<Hint label="Archive" keys={['a']}>
+									<Button size="00" dense pill translucent class="neutral" onclick={() => onAct('archive')}>
+										<Icon name="archive" size={15} /><span class="pill-label">Archive</span>
+									</Button>
+								</Hint>
+							{/if}
+							{#if onSnooze}
+								<Hint label="Snooze" keys={['z']}>
+									<Button size="00" dense pill translucent class="neutral" onclick={onSnooze}>
+										<Icon name="clock" size={15} /><span class="pill-label">Snooze</span>
+									</Button>
+								</Hint>
+							{/if}
+							<Hint label="Delete" keys={['d']}>
+								<Button size="00" dense pill translucent class="neutral" onclick={() => onAct('trash')}>
+									<Icon name="trash" size={15} /><span class="pill-label">Delete</span>
+								</Button>
+							</Hint>
+							<Button
+								size="00"
+								dense
+								pill
+								translucent
+								icon
+								class="neutral"
+								aria-label="More actions"
+								tooltip="More"
+								popover_placement="bottom-end"
+								popover_close_on_inside_click>
+								<Icon name="more-horizontal" size={15} />
+								{#snippet menu()}
+									<List>
+										<ListItem onclick={() => onAct('unread')}>
+											<span class="menu-row">Mark unread<kbd>u</kbd></span>
+										</ListItem>
+										{#if onMove}
+											<ListItem onclick={onMove}>
+												<span class="menu-row">Move to…<kbd>v</kbd></span>
+											</ListItem>
+										{/if}
+										<ListItem onclick={() => onAct('spam')}>
+											<span class="menu-row">Report spam<kbd>!</kbd></span>
+										</ListItem>
+									</List>
+								{/snippet}
+							</Button>
+						{/if}
+					</div>
+				{/if}
 			</div>
 		</header>
 
@@ -634,59 +974,31 @@
 
 		{#if showMessages}
 			<div class="messages" class:veiled>
-			{#each docs as m (m.id)}
-				<section class="message" class:collapsed={!isExpanded(String(m.id))}>
-					<button class="msg-head" onclick={() => toggle(String(m.id))} {@attach ripple({ opacity: 0.08 })}>
-						<Avatar name={who(m)} size="2" />
-						<span class="meta">
-							<Sender name={who(m)} email={whoEmail(m)} />
-							{#if recipients(m)}
-								<span class="to">to {recipients(m)}</span>
-							{/if}
-						</span>
-						<span class="date">{fmt(m.date)}</span>
-					</button>
-					{#if isExpanded(String(m.id))}
-						<div class="body-surface" class:bare={bareBodies[String(m.id)]}>
-							<MessageBody
-								messageId={String(m.id)}
-								excerpt={m.text_excerpt ?? m.preview ?? ''}
-								hasHtml={hasHtmlBody(m)}
-								onTier={(tier) => (bareBodies[String(m.id)] = tier !== 'design')}
-								onReady={() => markPainted(String(m.id))} />
-						</div>
-						{#if attachmentsFor.get(String(m.id))?.length}
-							<div class="attachments">
-								{#each attachmentsFor.get(String(m.id)) ?? [] as att (att.id)}
-									<a
-										class="att-chip"
-										href="/api/attachments/{encodeURIComponent(att.id)}"
-										target="_blank"
-										rel="noopener"
-										title={att.filename || 'attachment'}>
-										{#if (att.mime_type ?? '').startsWith('image/')}
-											<!-- Images preview themselves — the bytes endpoint serves
-											     raster types inline, so the chip's icon IS the file. -->
-											<img
-												class="att-thumb"
-												src="/api/attachments/{encodeURIComponent(att.id)}"
-												alt=""
-												loading="lazy" />
-										{:else}
-											<Icon name={attIcon(att.mime_type)} size={15} />
-										{/if}
-										<span class="att-name">{att.filename || 'attachment'}</span>
-										<span class="att-size">{fmtSize(att.size_bytes)}</span>
-										<Icon name="download" size={13} class="att-dl" />
-									</a>
-								{/each}
-							</div>
-						{/if}
+				{#each segments as seg (seg.kind === 'msg' ? String(seg.m.id) : `stack:${seg.key}`)}
+					{#if seg.kind === 'msg'}
+						{@render message(seg.m)}
 					{:else}
-						<button class="snippet" onclick={() => toggle(String(m.id))}>{m.preview ?? ''}</button>
+						<Expand show={!unstacked}>
+							<div class="message">
+								<button
+									class="msg-head stack-row"
+									onclick={() => (unstacked = true)}
+									{@attach ripple({ opacity: 0.08 })}>
+									<span class="stack-count">{seg.msgs.length}</span>
+									<span class="meta">
+										<span class="stack-label">{seg.msgs.length} older messages</span>
+										<span class="snippet">{stackSenders(seg.msgs)}</span>
+									</span>
+								</button>
+							</div>
+						</Expand>
+						<Expand show={unstacked}>
+							{#each seg.msgs as m (m.id)}
+								{@render message(m)}
+							{/each}
+						</Expand>
 					{/if}
-				</section>
-			{/each}
+				{/each}
 			</div>
 		{/if}
 		{#if !showMessages || veiled}
@@ -699,15 +1011,121 @@
 						<span class="from">{previewFrom}</span>
 						<span class="to"><span class="sk-line inline" style:width="120px"></span></span>
 					</span>
-					<span class="date">{fmt(previewDate)}</span>
+					<span class="date">{fmtShort(previewDate)}</span>
 				</div>
-				<div class="body-surface skeleton">
-					{@render shimmer(['100%', '97%', '92%', '99%', '68%', '100%', '85%', '54%'])}
+				<div class="msg-body">
+					<div class="body-surface skeleton">
+						{@render shimmer(['100%', '97%', '92%', '99%', '68%', '100%', '85%', '54%'])}
+					</div>
 				</div>
 			</section>
 		{/if}
 	</article>
 {/if}
+
+<!-- One message: a head that toggles it (hover, press, ripple) with per-message
+     reply actions beside it, and a body that animates open and shut. -->
+{#snippet message(m: Message)}
+	{@const id = String(m.id)}
+	{@const open = isExpanded(m)}
+	{@const line = recipientLine(m)}
+	<section class="message" data-mid={id}>
+		<div class="head-wrap">
+			<button
+				class="msg-head"
+				class:has-actions={!!onReply}
+				aria-expanded={open}
+				onclick={() => toggle(m)}
+				{@attach ripple({ opacity: 0.08 })}>
+				<Avatar name={who(m)} src={verifiedAvatarUrl(whoEmail(m))} size="2" />
+				<span class="meta">
+					<Sender name={who(m)} email={whoEmail(m)} />
+					<!-- Open: who it went to (a shimmer holds the line while the full
+					     row loads). Closed: the opening words. -->
+					<Expand show={open && line !== ''}>
+						<span class="to">
+							{#if line === null}<span class="sk-line inline" style:width="120px"></span>{:else}{line}{/if}
+						</span>
+					</Expand>
+					<Expand show={!open}>
+						<span class="snippet">{m.preview ?? ''}</span>
+					</Expand>
+				</span>
+				<span class="date" title={fmt(m.date)}>{fmtShort(m.date)}</span>
+			</button>
+			{#if onReply}
+				<div class="msg-actions">
+					<Button
+						size="0"
+						transparent
+						icon
+						class="neutral"
+						aria-label="More for this message"
+						tooltip="More"
+						popover_placement="bottom-end"
+						popover_close_on_inside_click>
+						<Icon name="more-horizontal" size={15} />
+						{#snippet menu()}
+							<List>
+								{#each REPLY_ORDER as kind (kind)}
+									<ListItem onclick={() => onReply(kind, id)}>
+										<span class="menu-label"><Icon name={REPLY_KINDS[kind].icon} size={15} />{REPLY_KINDS[kind].label}</span>
+									</ListItem>
+								{/each}
+							</List>
+						{/snippet}
+					</Button>
+				</div>
+			{/if}
+		</div>
+		<Expand show={open}>
+			<!-- Mounted on first open and kept after, so closing animates instead
+			     of the body vanishing. A never-opened message loads no frame. -->
+			{#if open || everOpened.has(id)}
+				<div class="msg-body">
+					<div class="body-surface" class:bare={bareBodies[id]}>
+						<MessageBody
+							messageId={id}
+							excerpt={m.text_excerpt ?? m.preview ?? ''}
+							hasHtml={hasHtmlBody(m)}
+							onTier={(tier) => (bareBodies[id] = tier !== 'design')}
+							onReady={() => markPainted(id)} />
+					</div>
+					{#if attachmentsFor.get(id)?.length}
+						<div class="attachments">
+							{#each attachmentsFor.get(id) ?? [] as att (att.id)}
+								<Button
+									size="0"
+									dense
+									pill
+									translucent
+									class="neutral att-chip"
+									href="/api/attachments/{encodeURIComponent(att.id)}"
+									target="_blank"
+									tooltip={att.filename || 'attachment'}>
+									<span class="att-icon">
+										{#if (att.mime_type ?? '').startsWith('image/')}
+											<!-- Images preview themselves: the bytes endpoint serves
+											     raster types inline, so the chip's icon IS the file. -->
+											<img
+												src="/api/attachments/{encodeURIComponent(att.id)}"
+												alt=""
+												loading="lazy" />
+										{:else}
+											<Icon name={attIcon(att.mime_type)} size={14} />
+										{/if}
+									</span>
+									<span class="att-name">{att.filename || 'attachment'}</span>
+									<span class="att-size">{fmtSize(att.size_bytes)}</span>
+								</Button>
+							{/each}
+						</div>
+					{/if}
+				</div>
+			{/if}
+		</Expand>
+	</section>
+{/snippet}
 
 <style>
 	.placeholder {
@@ -720,6 +1138,21 @@
 	.thread {
 		position: relative;
 		min-height: 100%;
+		/* The sticky header slides up by its top padding and subject block
+		   (measured: --title-h), so only the action row stays pinned, with
+		   --space-3 above it to match the header's --space-3 bottom padding:
+		   centred in the stuck bar. */
+		--stick-top: calc(-1 * (var(--space-4) + var(--title-h, 0px)));
+		/* Expand shows its content with an explicit `visibility: visible`, which
+		   would punch through the page's hidden staging slot (and .veiled) and
+		   paint the incoming thread over the one on screen. Inherit instead. */
+		:global(.expand.show > *) {
+			visibility: inherit;
+		}
+	}
+	/* The draft shell has no action row: its whole header stays pinned. */
+	.thread.draft {
+		--stick-top: 0px;
 	}
 	/* Loaded but held behind the skeleton: laid out (so its body frame loads
 	   and measures) and invisible, out of the flow so the skeleton keeps its place. */
@@ -754,7 +1187,7 @@
 	}
 	.thread-head {
 		position: sticky;
-		top: 0;
+		top: var(--stick-top);
 		z-index: 1;
 		background: var(--color-bg-1);
 		padding: var(--space-4) 0 var(--space-3);
@@ -768,6 +1201,8 @@
 		max-width: 76ch;
 		margin: 0 auto;
 		padding: 0 var(--space-5);
+		/* The toolbar drops its pill labels when the column gets narrow. */
+		container: head / inline-size;
 	}
 	/* The subject has priority over the toolbar. A short subject shares its line
 	   with the icons; one that would have to wrap to make room for them pushes the
@@ -804,6 +1239,92 @@
 		display: inline-flex;
 		align-items: center;
 		color: var(--color-warning);
+	}
+	/* Neutral (non-brand) buttons: Button derives its text and wash from the
+	   action colour; point it at the page's own text colour instead, read on the
+	   ancestor (--_ink) because the button redefines --color-text itself. */
+	.thread {
+		--_ink: var(--color-text);
+		--_ink-muted: var(--color-text-muted, var(--color-text-disabled));
+	}
+	.thread :global(.button.neutral:is(.translucent, .transparent)) {
+		--color-text: var(--_ink);
+		--color-text-active: var(--_ink);
+	}
+	.msg-actions :global(.button.neutral.transparent) {
+		--color-text: var(--_ink-muted);
+	}
+	.subject-row :global(.button.transparent.star-toggle) {
+		flex-shrink: 0;
+		--color-text: var(--_ink-muted);
+		--color-text-active: var(--_ink);
+	}
+	.subject-row :global(.button.transparent.star-toggle.on) {
+		--color-text: var(--color-warning);
+		--color-text-active: var(--color-warning);
+	}
+	/* State, not explanation: which account it landed in, and how long it is. */
+	.head-meta {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 2px var(--space-3);
+		margin-top: 2px;
+		font-size: var(--font-size-00);
+		color: var(--color-text-disabled);
+		font-variant-numeric: tabular-nums;
+	}
+	.acct {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.dot {
+		width: 8px;
+		height: 8px;
+		border-radius: 50%;
+		flex-shrink: 0;
+	}
+	.toolbar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-1);
+		margin-top: var(--space-3);
+		/* Pills: neutral grey, icon + label; only Reply carries the brand colour.
+		   The icon/label gap goes on the clickable element, not the .button root:
+		   on the split Reply button the root holds both halves, side by side. */
+		:global(.button > :is(button, a):not(.dropdown-trigger)) {
+			gap: 5px;
+		}
+		.tb-gap {
+			margin-inline: var(--space-1);
+		}
+		/* The ⋯ pill sits at the far end, apart from the thread actions. */
+		> :global(:last-child) {
+			margin-left: auto;
+		}
+	}
+	/* Too narrow for the labelled row: the pills go icon-only (their hints still
+	   name them) rather than wrapping the toolbar onto two lines. */
+	@container head (max-width: 560px) {
+		.pill-label {
+			display: none;
+		}
+	}
+	.menu-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-4);
+		width: 100%;
+		kbd {
+			color: var(--color-text-disabled);
+		}
 	}
 	/* --- Draft preview --- */
 	.draft-tag {
@@ -873,6 +1394,13 @@
 	   doesn't shift when the messages load. */
 	.msg-head.static {
 		cursor: default;
+		&::before {
+			display: none;
+		}
+		&:active {
+			translate: none;
+			scale: none;
+		}
 	}
 	/* The framed body sheet is reused verbatim (same border/radius/shadow); only its
 	   inner content swaps from shimmer lines to the iframe, so the card never jumps. */
@@ -945,17 +1473,29 @@
 		max-width: 76ch;
 		margin: var(--space-3) auto;
 		padding: 0 var(--space-5);
+		/* The head's press measures its shrink against this width (100cqi). */
+		container-type: inline-size;
 	}
-	.message + .message {
+	/* In the thread, messages are separated by a hairline and spaced with padding
+	   (not margins): inside Expand's clipped wrappers margins wouldn't collapse,
+	   and a folded stack must take its separators with it. */
+	.messages .message {
+		margin-block: 0;
+		padding-block: var(--space-3);
 		border-top: 1px solid var(--dm-hairline);
-		padding-top: var(--space-3);
+	}
+	.messages > .message:first-child {
+		border-top: none;
+	}
+	/* Land a scrolled-to message just under the pinned action row. */
+	.message {
+		scroll-margin-top: calc(var(--head-h, 0px) + var(--stick-top, 0px) + var(--space-2));
 	}
 	/* The message body sits on a contained "sheet" so HTML email (rendered on its
 	   own white iframe background) reads as an intentional card instead of a slab
 	   bleeding edge-to-edge — which is especially jarring in dark mode. overflow
 	   clips the iframe's corners to the radius; the border carries the edge. */
 	.body-surface {
-		margin-top: var(--space-3);
 		border: 1px solid var(--color-border);
 		border-radius: var(--radius-md);
 		overflow: hidden;
@@ -1003,61 +1543,182 @@
 		gap: var(--space-2);
 		margin-top: var(--space-2);
 	}
-	.att-chip {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		max-width: 280px;
-		padding: 6px 10px;
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-md);
-		background: var(--color-bg-0);
-		color: inherit;
-		text-decoration: none;
-		font-size: var(--font-size-0);
-		transition:
-			border-color 120ms var(--ease-out, ease),
-			background 120ms var(--ease-out, ease);
+	/* Attachment chips are Buttons (pill, neutral wash, press, ripple, hover):
+	   a round type badge, the name, and the size. The badge sits 4px in from the
+	   pill's end, so it's a circle concentric with the pill's rounded end. */
+	.attachments :global(.button.att-chip) {
+		max-width: 300px;
+		:global(> a) {
+			gap: var(--space-2);
+			/* 4px around the badge on the top, bottom and left (even insets). */
+			padding-block: 4px;
+			padding-left: 4px;
+			min-width: 0;
+		}
 	}
-	.att-chip:hover {
-		border-color: color-mix(in oklab, var(--color-primary) 45%, var(--color-border));
-		background: color-mix(in oklab, var(--color-primary) 5%, var(--color-bg-0));
-	}
-	.att-thumb {
-		width: 22px;
-		height: 22px;
-		object-fit: cover;
-		border-radius: var(--radius-sm);
+	.att-icon {
+		display: grid;
+		place-items: center;
+		/* The dense size-0 pill is 32.5px tall; with its 4px padding the badge sits
+		   ~4px in on every side, a circle concentric with the pill's end. An
+		   explicit size, not a stretch: the chip has to measure it before layout,
+		   or a stretched badge squeezes the name into an ellipsis. */
+		width: 24px;
+		height: 24px;
 		flex-shrink: 0;
-		background: var(--color-bg-2);
+		border-radius: 50%;
+		overflow: hidden;
+		background: oklch(from var(--_ink) l c h / 0.1);
+		color: oklch(from var(--_ink) l c h / 0.7);
+		img {
+			width: 100%;
+			height: 100%;
+			object-fit: cover;
+		}
 	}
 	.att-name {
+		min-width: 0;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
 	.att-size {
-		color: var(--color-text-disabled);
+		/* Button's own disabled tint derives from the brand colour; dim the ink. */
+		color: oklch(from var(--_ink) l c h / 0.55);
+		font-size: var(--font-size-00);
 		font-variant-numeric: tabular-nums;
 		flex-shrink: 0;
 	}
-	.att-chip :global(.att-dl) {
-		color: var(--color-text-disabled);
-		flex-shrink: 0;
+	.menu-label {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-2);
 	}
+	/* The head is a full-width press target. It bleeds --_bleed past the reading
+	   column on every side, so its hover fill and ripple frame the avatar and date
+	   evenly while the content stays on the column's edges. */
 	.msg-head {
+		--_bleed: var(--space-2);
+		--_radius: var(--radius-lg, 8px);
 		position: relative;
-		overflow: hidden;
+		isolation: isolate;
 		display: flex;
 		align-items: center;
 		gap: var(--space-3);
-		width: 100%;
+		width: calc(100% + 2 * var(--_bleed));
+		margin: calc(-1 * var(--_bleed));
+		padding: var(--_bleed);
 		background: none;
 		border: none;
-		padding: 0;
+		border-radius: var(--_radius);
+		color: inherit;
 		cursor: pointer;
 		text-align: left;
 		font: inherit;
+		transition:
+			translate 200ms ease,
+			scale 200ms ease;
+		@supports (corner-shape: squircle) {
+			corner-shape: squircle;
+			border-radius: calc(var(--_radius) * 2);
+		}
+		/* Hover fill: snaps in, fades out (the transition lives on the resting rule). */
+		&::before {
+			content: '';
+			position: absolute;
+			inset: 0;
+			z-index: -1;
+			border-radius: inherit;
+			corner-shape: inherit;
+			background: var(--color-text);
+			opacity: 0;
+			transition: opacity 300ms;
+		}
+		&:hover::before {
+			opacity: 0.05;
+			transition: none;
+		}
+		&:focus-visible {
+			outline: 2px solid var(--color-primary);
+			outline-offset: -2px;
+		}
+		/* Wide-row press: x gives up a fixed --press-shrink of width however wide
+		   the row is (100cqi = the .message container), y squashes. */
+		&:active {
+			translate: 0 2px;
+			scale: 0.98 var(--press-scale-y, 0.85);
+			scale: clamp(0.9, 1 - tan(atan2(var(--press-shrink, 20px), 100cqi)), 1)
+				var(--press-scale-y, 0.85);
+		}
+	}
+	/* The open/close swaps of the snippet and "to" lines ride Expand; the lines
+	   themselves just need to clip to one row. */
+	.meta :global(.expand) {
+		min-width: 0;
+	}
+	.msg-body {
+		/* Padding, not margins: Expand clips its content, so the space (and the
+		   card's 1px shadow) must sit inside the measured box. */
+		padding: var(--space-3) 0 3px;
+	}
+	/* The head toggle and its per-message actions are siblings (a button can't
+	   hold buttons): the actions sit over space the head reserves on its right. */
+	.head-wrap {
+		position: relative;
+		/* the ⋯ button (~39px) plus a gap before the date */
+		--_actions-w: 44px;
+	}
+	.msg-head.has-actions {
+		padding-right: calc(var(--_bleed) + var(--_actions-w));
+	}
+	.msg-actions {
+		position: absolute;
+		top: 50%;
+		right: 0;
+		translate: 0 -50%;
+		display: flex;
+		gap: 2px;
+		color: var(--color-text-disabled);
+		/* Snap in on hover/focus, fade out on leave. */
+		opacity: 0;
+		transition: opacity 300ms;
+	}
+	.head-wrap:hover .msg-actions,
+	.msg-actions:focus-within {
+		opacity: 1;
+		transition: none;
+	}
+	@media (hover: none) {
+		.msg-actions {
+			opacity: 1;
+		}
+	}
+	/* Favicons and logos are small transparent glyphs: give them a backdrop and
+	   contain them, as the thread list does, instead of cropping with cover. */
+	.msg-head :global(.avatar img) {
+		background: var(--color-bg-3);
+		object-fit: contain;
+		padding: 3px;
+		box-sizing: border-box;
+	}
+	/* "N older messages": the count sits in the avatar column so the row reads
+	   as part of the same stack of heads. */
+	.stack-count {
+		display: grid;
+		place-items: center;
+		width: 40px;
+		height: 40px;
+		flex-shrink: 0;
+		border-radius: 50%;
+		border: 1px solid var(--color-border);
+		background: var(--color-bg-2);
+		font-size: var(--font-size-0);
+		font-weight: var(--font-weight-semibold, 600);
+		font-variant-numeric: tabular-nums;
+	}
+	.stack-label {
+		font-size: var(--font-size-0);
+		font-weight: var(--font-weight-semibold, 600);
 	}
 	.meta {
 		display: flex;
@@ -1085,16 +1746,8 @@
 	}
 	.snippet {
 		display: block;
-		width: 100%;
-		text-align: left;
-		margin-top: var(--space-2);
-		padding: 0;
-		background: none;
-		border: none;
 		color: var(--color-text-disabled);
-		font: inherit;
 		font-size: var(--font-size-0);
-		cursor: pointer;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
@@ -1135,8 +1788,14 @@
 		/* The desktop icon cluster gives way to the page's fixed bottom action
 		   bar; the draft CTA has no bottom-bar stand-in, so it stays — wrapping
 		   onto its own line under the (narrow) subject. */
-		.actions:not(.draft-actions) {
+		.actions:not(.draft-actions),
+		.toolbar {
 			display: none;
+		}
+		/* No action row to keep pinned: the whole header (back arrow included)
+		   stays put, as before. */
+		.thread {
+			--stick-top: 0px;
 		}
 		.subject-row {
 			flex-wrap: wrap;
