@@ -8,6 +8,8 @@
 	const TABS = [
 		{ id: 'accounts', label: 'Accounts' },
 		{ id: 'identities', label: 'Identities' },
+		{ id: 'teams', label: 'Teams' },
+		{ id: 'templates', label: 'Templates' },
 		{ id: 'ai', label: 'AI Triage' },
 		{ id: 'subscriptions', label: 'Subscriptions' },
 		{ id: 'rules', label: 'Rules' },

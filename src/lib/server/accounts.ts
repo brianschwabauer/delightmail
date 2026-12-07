@@ -7,6 +7,9 @@
 import type { RequestEvent } from '@sveltejs/kit';
 import { DelightError } from '@delightstack/utilities';
 import { listDocs, countDocs, type ListableDb } from './db-list';
+import { isRevoked } from './teams';
+import { canAdmin, isTeamOrg, type SessionOrg } from '#lib/teams.ts';
+import type { MailboxRpc } from '#lib/mailbox-rpc.ts';
 
 const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -98,11 +101,23 @@ export async function handleGoogleCallback(event: RequestEvent): Promise<Respons
 	}
 	if (!code || !state) return redirectWithToast(event, 'Gmail connect was cancelled.');
 
+	// The callback is a top-level navigation from Google, so it carries no Org-ID:
+	// the mailbox it connects to (personal or a team) comes from the state stashed
+	// at start. It must still be one this session can set up — a team's admin.
 	const org_id = await penv.KV.get(`oauth-state:${state}`);
-	if (!org_id || org_id !== event.locals.org_id) {
+	const session_org = (event.locals.session as { org?: Record<string, SessionOrg> } | undefined)
+		?.org?.[org_id ?? ''];
+	const allowed =
+		!!org_id &&
+		!!session_org &&
+		(!isTeamOrg(session_org) ||
+			(canAdmin(session_org.p) &&
+				!(await isRevoked(penv.KV, org_id, String(event.locals.session?.uid)))));
+	if (!allowed || !org_id) {
 		return redirectWithToast(event, 'Gmail connect failed (bad state).');
 	}
 	await penv.KV.delete(`oauth-state:${state}`);
+	const team = isTeamOrg(session_org);
 
 	let tokens;
 	try {
@@ -124,8 +139,19 @@ export async function handleGoogleCallback(event: RequestEvent): Promise<Respons
 
 	// Fetch the account email from the id_token / userinfo.
 	const email = await fetchGoogleEmail(tokens.access_token);
-	const db = event.locals.db;
-	if (!db) return DelightError.badRequest('No mailbox').toResponse();
+	const db = penv.MAILBOX.get(penv.MAILBOX.idFromName(org_id)) as unknown as MailboxRpc;
+
+	// One Gmail address syncs into one mailbox: the push route below maps the
+	// address to a single account. Connecting it to a second mailbox would
+	// silently steal the first one's live updates.
+	const routed = await penv.KV.get(`gmail-route:${email.toLowerCase()}`);
+	if (routed && !(await findAccountByEmail(db, email))) {
+		return redirectWithToast(
+			event,
+			`${email} is already connected to another mailbox. Remove it there first.`,
+			team ? `/settings/teams/${encodeURIComponent(org_id)}` : '/settings/accounts',
+		);
+	}
 
 	// Idempotent-ish: reuse an existing account row for this email if present.
 	const existing = await findAccountByEmail(db, email);
@@ -150,8 +176,7 @@ export async function handleGoogleCallback(event: RequestEvent): Promise<Respons
 		limit: 100,
 	});
 	const hasIdentity = identities.some(
-		(i) =>
-			i.account_id === account_id && (i.email ?? '').toLowerCase() === email.toLowerCase(),
+		(i) => i.account_id === account_id && (i.email ?? '').toLowerCase() === email.toLowerCase(),
 	);
 	if (!hasIdentity) {
 		await db.create('identity', {
@@ -181,7 +206,7 @@ export async function handleGoogleCallback(event: RequestEvent): Promise<Respons
 	return redirectWithToast(
 		event,
 		`Connected ${email}. Backfilling your mail…`,
-		'/settings/accounts',
+		team ? `/settings/teams/${encodeURIComponent(org_id)}` : '/settings/accounts',
 	);
 }
 

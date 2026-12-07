@@ -78,7 +78,7 @@
 	async function turnOnPush() {
 		enablingPush = true;
 		try {
-			const r = await enablePush();
+			const r = await enablePush(data.mailboxes.filter((m) => m.kind === 'team').map((m) => m.fetch));
 			toast(r.ok ? 'Notifications enabled on this device.' : r.reason || 'Could not enable notifications.');
 		} finally {
 			enablingPush = false;

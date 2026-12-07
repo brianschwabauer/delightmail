@@ -510,6 +510,9 @@ function updateThreadCounters(
 		subject_normalized: is_newest ? normalizeSubject(msg.subject) : undefined,
 		gmail_thread_ids: gmailIds.length ? gmailIds : undefined,
 		snoozed_until: wakes ? 0 : undefined,
+		// New mail from outside is unread for every member of a team mailbox (in a
+		// personal one the client ignores read_by and reads unread_count).
+		read_by: inbound ? [] : undefined,
 	});
 }
 

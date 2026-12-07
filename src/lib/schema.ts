@@ -154,6 +154,15 @@ export const threadTable = Database.table('thread', (s) => ({
 	gmail_thread_ids: s
 		.array(s.object({ account_id: s.string(), thread_id: s.string() }))
 		.optional(),
+	// --- team (shared inbox) state; unused in a personal mailbox ---
+	// The member the conversation is assigned to (auth user id). Keyword: the
+	// Mine / Unassigned views filter on it.
+	assignee_id: s.string().keyword().optional(),
+	// Members who have read the latest inbound mail (auth user ids); new inbound
+	// mail resets it to []. In a team a conversation is unread for a member when
+	// unread_count > 0 and they aren't listed — reading adds them and never
+	// touches unread_count (see teamUnread in #lib/mail/team-state.ts).
+	read_by: s.array(s.string()).keyword().optional(),
 }), {
 	indexes: [
 		// Folder views (server-side lists): WHERE folder = ? ORDER BY last_message_at DESC.
@@ -241,6 +250,12 @@ export const messageTable = Database.table('message', (s) => ({
 			{ value: 'sent', label: 'Sent' },
 			{ value: 'failed', label: 'Failed' },
 		])
+		.optional(),
+	// Which team member sent an outbound message (a shared address has many
+	// senders). Carried: the reader shows it from the synced doc.
+	sent_by: s
+		.object({ id: s.string().optional(), name: s.string().optional() })
+		.carried()
 		.optional(),
 }), {
 	indexes: [
@@ -401,6 +416,8 @@ export const pushSubscriptionTable = Database.table('push_subscription', (s) => 
 	keys: s.object({ p256dh: s.string(), auth: s.string() }),
 	device_label: s.string().optional(),
 	failed_count: s.number().default(0),
+	// In a team mailbox, the member whose device this is (pushes are per member).
+	user_id: s.string().keyword().optional(),
 }));
 
 // ---------------------------------------------------------------------------
@@ -469,6 +486,92 @@ export const outboxTable = Database.table('outbox', (s) => ({
 	last_error: s.string().optional(),
 }));
 
+// ---------------------------------------------------------------------------
+// thread_event — a team conversation's timeline: internal comments (only
+// members see them; they never leave the app) and activity such as
+// assignments and archives. Shown between the messages, by time.
+// ---------------------------------------------------------------------------
+export const THREAD_EVENT_KINDS = [
+	{ value: 'comment', label: 'Comment' },
+	{ value: 'assigned', label: 'Assigned' },
+	{ value: 'unassigned', label: 'Unassigned' },
+	{ value: 'archived', label: 'Archived' },
+	{ value: 'reopened', label: 'Moved to inbox' },
+	{ value: 'snoozed', label: 'Snoozed' },
+	{ value: 'trashed', label: 'Trashed' },
+	{ value: 'spam', label: 'Marked spam' },
+];
+
+export const threadEventTable = Database.table('thread_event', (s) => ({
+	id: s.primaryKey(),
+	// Cascade: a conversation deleted forever takes its timeline with it.
+	thread_id: s
+		.foreignKey({ type: 'string', table: 'thread', column: 'id' })
+		.onDelete('CASCADE')
+		.searchable(),
+	kind: s.enum(THREAD_EVENT_KINDS).searchable(),
+	// Who did it (auth user id + name at the time). Set by the server, never the client.
+	actor_id: s.string().keyword().optional(),
+	actor_name: s.string().carried().optional(),
+	// A comment's text. Plain text; `@Name` mentions are resolved into `mentions`.
+	body: s.string().carried().optional(),
+	// Members a comment mentions (auth user ids) — drives their notification.
+	mentions: s.array(s.string()).keyword().optional(),
+	// The member an assignment names.
+	target_id: s.string().keyword().optional(),
+	target_name: s.string().carried().optional(),
+	// When it happened (epoch ms). Sortable: the timeline orders by it.
+	at: s.number().sortable().default(0),
+}), {
+	indexes: [{ columns: ['thread_id', 'at'] }],
+});
+
+// ---------------------------------------------------------------------------
+// member_pref — one team member's own settings in that team (team mailboxes
+// only; the row id is the member's auth user id). Each member writes only
+// their own row.
+// ---------------------------------------------------------------------------
+export const MEMBER_INBOX_MODES = [
+	{ value: 'all', label: 'Everything' },
+	{ value: 'mine_unassigned', label: 'Mine and unassigned' },
+	{ value: 'mine', label: 'Only mine' },
+];
+
+export const memberPrefTable = Database.table('member_pref', (s) => ({
+	id: s.primaryKey(),
+	user_id: s.string().keyword(),
+	// Which of the team's conversations join this member's own inbox (and push).
+	// The team's own views in the rail always show everything.
+	inbox: s.enum(MEMBER_INBOX_MODES).searchable().default('all'),
+	// Per shared address: the From name and signature this member sends with.
+	identities: s
+		.array(
+			s.object({
+				identity_id: s.string(),
+				name: s.string().optional(),
+				signature_doc: s.string().optional(),
+			}),
+		)
+		.carried()
+		.optional(),
+}));
+
+// ---------------------------------------------------------------------------
+// template — a saved reply. Personal templates live in the personal mailbox,
+// a team's in the team's (shared by its members). `{{first_name}}` and friends
+// are filled in when inserted (see #lib/mail/templates.ts).
+// ---------------------------------------------------------------------------
+export const templateTable = Database.table('template', (s) => ({
+	id: s.primaryKey(),
+	name: s.string().searchable(),
+	// The body as an editor document (JSON). Carried: compose inserts it locally.
+	body_doc: s.string().carried(),
+	// Plain text of the body, for search and the picker's preview.
+	body_text: s.string().searchable().optional(),
+	created_by: s.string().keyword().optional(),
+	use_count: s.number().sortable().optional(),
+}));
+
 export const tables = {
 	account: accountTable,
 	identity: identityTable,
@@ -483,6 +586,9 @@ export const tables = {
 	push_subscription: pushSubscriptionTable,
 	settings: settingsTable,
 	outbox: outboxTable,
+	thread_event: threadEventTable,
+	member_pref: memberPrefTable,
+	template: templateTable,
 };
 
 export type Tables = typeof tables;
@@ -499,6 +605,9 @@ export type UnsubscribeTask = Database.Entity<typeof unsubscribeTaskTable>;
 export type PushSubscription = Database.Entity<typeof pushSubscriptionTable>;
 export type Settings = Database.Entity<typeof settingsTable>;
 export type Outbox = Database.Entity<typeof outboxTable>;
+export type ThreadEvent = Database.Entity<typeof threadEventTable>;
+export type MemberPref = Database.Entity<typeof memberPrefTable>;
+export type Template = Database.Entity<typeof templateTable>;
 
 /** Address pair used throughout the mail domain. */
 export interface Address {

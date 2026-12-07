@@ -23,7 +23,8 @@ import {
 	handleImage,
 } from './body-endpoint';
 import { handleOrgConsolidate } from './orgs';
-import { handleThreadActions } from './thread-actions';
+import { handleAssign } from './teams';
+import { handleDraftReply, handleThreadActions } from './thread-actions';
 import { handleSend, handleUndoSend, handleSaveDraft, handleDeleteDraft } from './send';
 import {
 	handleTriageTest,
@@ -35,6 +36,22 @@ import {
 import { handleVapidKey, handlePushSubscribe, handlePushUnsubscribe } from './push';
 import { handleDevSeed } from './dev-seed';
 import { isDevEnv } from './is-dev';
+import { canAdmin } from '#lib/teams.ts';
+
+/**
+ * Routes that set up a mailbox rather than work in it: connecting and removing
+ * accounts, and AI triage testing and spend. In a team they're for admins.
+ * (The Gmail callback is checked separately — it arrives without an Org-ID and
+ * names its team in the OAuth state.)
+ */
+function adminOnly(pathname: string): boolean {
+	if (pathname === '/api/accounts/google/callback') return false;
+	return (
+		pathname.startsWith('/api/accounts/') ||
+		pathname === '/api/triage/test' ||
+		pathname === '/api/triage/usage'
+	);
+}
 
 export function createMailHandle(): Handle {
 	return async ({ event, resolve }) => {
@@ -44,6 +61,12 @@ export function createMailHandle(): Handle {
 		if (!event.locals.session) return DelightError.unauthorized('Sign in required').toResponse();
 		if (!event.locals.org_id || !event.locals.db) {
 			return DelightError.badRequest('No mailbox for this session').toResponse();
+		}
+		if (event.locals.org_is_team && !canAdmin(event.locals.org_permission) && adminOnly(pathname)) {
+			return new DelightError({
+				message: 'Only team admins can do this.',
+				status: 403,
+			}).toResponse();
 		}
 
 		try {
@@ -129,6 +152,12 @@ async function route(event: RequestEvent): Promise<Response> {
 	// --- thread actions (P2) ---
 	if (pathname === '/api/threads/actions' && method === 'POST') {
 		return handleThreadActions(event);
+	}
+	if (pathname === '/api/threads/assign' && method === 'POST') {
+		return handleAssign(event);
+	}
+	if (pathname === '/api/threads/draft-reply' && method === 'POST') {
+		return handleDraftReply(event);
 	}
 
 	// --- send (P3) ---

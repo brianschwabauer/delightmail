@@ -45,7 +45,7 @@ export async function handleMessageBody(event: RequestEvent, id: string): Promis
 		const cached = await kv.get(cacheKey, { cacheTtl: BODY_KV_EDGE_TTL_SECONDS });
 		if (cached !== null) {
 			return bodyResponse(
-				format === 'text' ? cached : typeset(serveable(cached), scheme),
+				format === 'text' ? cached : forOrg(event, typeset(serveable(cached), scheme)),
 				contentType,
 			);
 		}
@@ -87,7 +87,23 @@ export async function handleMessageBody(event: RequestEvent, id: string): Promis
 		text_as_html ? textToHtml : undefined,
 	);
 	if (body === null) return DelightError.notFound('Body not found').toResponse();
-	return bodyResponse(format === 'text' ? body : typeset(serveable(body), scheme), contentType);
+	return bodyResponse(
+		format === 'text' ? body : forOrg(event, typeset(serveable(body), scheme)),
+		contentType,
+	);
+}
+
+/**
+ * A team mailbox's body is requested with `?org=` (an iframe can't send a
+ * header), and its inline images live under that org. Their URLs are baked into
+ * the stored body without one, so point them at the same mailbox here. The
+ * personal mailbox is the default and needs nothing.
+ */
+function forOrg(event: RequestEvent, html: string): string {
+	const org = event.url.searchParams.get('org');
+	if (!org || org !== event.locals.org_id) return html;
+	const q = `org=${encodeURIComponent(org)}`;
+	return html.replace(/(["'(])(\/api\/attachments\/cid\/[^"'()\s?]+)/g, `$1$2?${q}`);
 }
 
 /**

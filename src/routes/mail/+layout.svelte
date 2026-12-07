@@ -16,6 +16,9 @@
 	import { provideActions } from '#lib/mail/actions-client.svelte.ts';
 	import { provideScope } from '#lib/mail/scope.svelte.ts';
 	import { provideFocus } from '#lib/mail/focus.svelte.ts';
+	import { provideMailboxes } from '#lib/mail/mailboxes.svelte.ts';
+	import type { ThreadEvent } from '#lib/schema.ts';
+	import { shareSubscription } from '#lib/push-client.ts';
 	import { takeUndoSend } from '#lib/mail/undo-send.ts';
 	import { startBodyDownloader } from '#lib/mail/body-downloader.ts';
 
@@ -34,14 +37,72 @@
 	// server's answer (resolved during SSR) until the index actually answers.
 	const accounts = db.list('account', { limit: 1 });
 	let skippedSetup = $state(false);
+	// A member of a team already has mail to read, even with no account of their own.
+	// svelte-ignore state_referenced_locally
+	const mailboxes = provideMailboxes(data.mailboxes, data.auth.id ?? '');
 	const hasAccounts = $derived(
-		accounts.status === 'loading' ? (data.has_accounts ?? true) : accounts.items.length > 0,
+		mailboxes.teams.length > 0 ||
+			(accounts.status === 'loading' ? (data.has_accounts ?? true) : accounts.items.length > 0),
 	);
 	const needsSetup = $derived(!hasAccounts && !skippedSetup);
 
+	// --- team pings: a teammate @mentions you or hands you a conversation ---
+	// Watched live in every team mailbox; anything from before this page opened is
+	// old news (the timeline still shows it).
+	const pingsSince = Date.now();
+	const pingLists = mailboxes.teams.map((mb) => ({
+		mb,
+		mentions: mb.db.list('thread_event', {
+			where: { mentions: { contains_any: [mailboxes.me] } },
+			order: [{ field: 'at', direction: 'DESC' }],
+			limit: 5,
+		}),
+		assigned: mb.db.list('thread_event', {
+			where: { target_id: { in: [mailboxes.me] } },
+			order: [{ field: 'at', direction: 'DESC' }],
+			limit: 5,
+		}),
+	}));
+	const pinged = new Set<string>();
+	$effect(() => {
+		for (const { mb, mentions, assigned } of pingLists) {
+			const rows = [...mentions.items, ...assigned.items] as ThreadEvent[];
+			for (const e of rows) {
+				const id = String(e.id);
+				if (pinged.has(id) || (e.at ?? 0) < pingsSince || e.actor_id === mailboxes.me) continue;
+				pinged.add(id);
+				const who = e.actor_name || 'A teammate';
+				const text =
+					e.kind === 'comment'
+						? `${who} mentioned you: ${(e.body ?? '').slice(0, 80)}`
+						: e.kind === 'assigned'
+							? `${who} assigned you a conversation in ${mb.name}`
+							: '';
+				if (!text) continue;
+				untrack(() =>
+					toast(text, {
+						action: {
+							label: 'Open',
+							onclick: () => openThread(mb.org_id, String(e.thread_id)),
+						},
+					}),
+				);
+			}
+		}
+	});
+	/** Show a conversation from anywhere in the mail UI (the list page listens). */
+	function openThread(org_id: string, thread_id: string) {
+		const go = () =>
+			window.dispatchEvent(new CustomEvent('dm:open-thread', { detail: { org_id, thread_id } }));
+		if (page.params.view) go();
+		else void goto('/mail/inbox').then(go);
+	}
+
 	const kb = provideKeyboard();
-	const actions = provideActions(data.db);
+	const actions = provideActions(mailboxes);
 	const scope = provideScope();
+	// svelte-ignore state_referenced_locally
+	scope.me = data.auth.id ?? '';
 	const focus = provideFocus();
 	let helpOpen = $state(false);
 	let paletteOpen = $state(false);
@@ -129,22 +190,33 @@
 	}
 
 	onMount(() => {
+		const stopPresence = mailboxes.startPresence();
+		// Devices with push on also get team mail, mentions and assignments.
+		void shareSubscription(mailboxes.teams.map((mb) => mb.fetch)).catch(() => {});
 		composeFromUrl();
 		void applyKeyboardOverrides();
 		// Failed sends were silent: the outbox flipped send_status to 'failed'
 		// and broadcast it, but nothing listened. Losing a send silently is the
 		// one thing a mail client must never do.
-		const offSend = ws.on('send:status', (msg) => {
-			const e = msg as unknown as { status?: string | number; error?: string };
-			if (e.status === 'failed') {
-				toast(`Send failed${e.error ? `: ${e.error}` : ''} — the message stays in your outbox.`);
-			}
-		});
-		// Keep recent mail on the device so opening it is a local read.
-		const bodies = startBodyDownloader(db);
-		const offNewMail = ws.on('mail:new', (msg) => {
-			const id = (msg as { message_id?: string }).message_id;
-			if (id) bodies.add(String(id));
+		const offSend = mailboxes.all.map((mb) =>
+			mb.ws.on('send:status', (msg) => {
+				const e = msg as unknown as { status?: string | number; error?: string };
+				if (e.status === 'failed') {
+					toast(`Send failed${e.error ? `: ${e.error}` : ''} — the message stays in your outbox.`);
+				}
+			}),
+		);
+		// Keep recent mail on the device so opening it is a local read — team mail too.
+		const downloaders = mailboxes.all.map((mb) => {
+			const bodies = startBodyDownloader(mb.db, mb.org);
+			const off = mb.ws.on('mail:new', (msg) => {
+				const id = (msg as { message_id?: string }).message_id;
+				if (id) bodies.add(String(id));
+			});
+			return () => {
+				off();
+				bodies.stop();
+			};
 		});
 		// Warm the compose (editor) chunk once the main thread is idle.
 		const idle =
@@ -223,9 +295,13 @@
 			window.removeEventListener('keydown', onKey);
 			window.removeEventListener('pointerdown', onPointer, true);
 			off();
-			offSend?.();
-			offNewMail();
-			bodies.stop();
+			stopPresence();
+			for (const list of pingLists) {
+				list.mentions.destroy();
+				list.assigned.destroy();
+			}
+			for (const off of offSend) off?.();
+			for (const stop of downloaders) stop();
 			if ('requestIdleCallback' in window) window.cancelIdleCallback(idle as number);
 			else clearTimeout(idle as ReturnType<typeof setTimeout>);
 		};
@@ -237,7 +313,7 @@
 		<!-- svelte-ignore a11y_click_events_have_key_events -->
 		<!-- svelte-ignore a11y_no_static_element_interactions -->
 		<div class="drawer-backdrop" onclick={() => (drawerOpen = false)}></div>
-		<FolderRail {db} {view} {auth} onNavigate={() => (drawerOpen = false)} />
+		<FolderRail {view} {auth} onNavigate={() => (drawerOpen = false)} />
 	</div>
 	<main class="content">
 		{#if needsSetup}

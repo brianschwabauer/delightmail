@@ -38,7 +38,11 @@ interface MessageDoc {
 	folder?: string;
 }
 
-export function startBodyDownloader(db: MailDatabaseClient): {
+/** `org` names a team mailbox (its bodies are fetched as that team's). */
+export function startBodyDownloader(
+	db: MailDatabaseClient,
+	org?: string,
+): {
 	/** Fetch one message's body now (e.g. it just arrived). */
 	add: (message_id: string) => void;
 	stop: () => void;
@@ -75,7 +79,7 @@ export function startBodyDownloader(db: MailDatabaseClient): {
 	async function download(id: string, images: boolean) {
 		try {
 			cache ??= await caches.open(CACHE_NAME);
-			const url = bodyUrl(id, resolvedScheme());
+			const url = bodyUrl(id, resolvedScheme(), org);
 			let res = await cache.match(url);
 			if (!res) {
 				const fresh = await fetch(url, { priority: 'low', credentials: 'same-origin' });

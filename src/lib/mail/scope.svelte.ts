@@ -13,10 +13,19 @@ export interface ScopeAccount {
 	color: string;
 	/** Tells accounts with the same label apart ("Gmail 2"); empty when unique. */
 	detail?: string;
+	/** The mailbox (personal or team org) the account belongs to. */
+	org_id: string;
 }
 
+/**
+ * A scope narrows every view: `'all'`, an account id, or one team —
+ * `org:<org_id>` (everything), `org:<org_id>:mine` (assigned to the signed-in
+ * member) or `org:<org_id>:unassigned`.
+ */
 export class ScopeState {
-	/** 'all' or an account id. */
+	/** The signed-in member (for the Mine scope). */
+	me = '';
+	/** See the class comment. */
 	current = $state<'all' | string>('all');
 	/** Populated by the folder rail from the live account list (drives Ctrl+1..9). */
 	accounts = $state<ScopeAccount[]>([]);
@@ -39,10 +48,19 @@ export class ScopeState {
 		if (account) this.current = account.id;
 	}
 
-	/** True when a thread (by its contributing account ids) is in scope. */
-	includes(account_ids: string[] | undefined): boolean {
-		if (this.current === 'all') return true;
-		return !!account_ids?.includes(this.current);
+	/** True when a thread (by its accounts, assignee and mailbox) is in scope. */
+	includes(
+		thread: { account_ids?: string[] | null; assignee_id?: string | null },
+		org_id?: string,
+	): boolean {
+		const scope = this.current;
+		if (scope === 'all') return true;
+		if (!scope.startsWith('org:')) return !!thread.account_ids?.includes(scope);
+		const [, org, part] = scope.split(':');
+		if (org !== org_id) return false;
+		if (part === 'mine') return !!this.me && thread.assignee_id === this.me;
+		if (part === 'unassigned') return !thread.assignee_id;
+		return true;
 	}
 }
 

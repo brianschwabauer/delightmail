@@ -10,9 +10,10 @@
 import type { RequestEvent } from '@sveltejs/kit';
 import { DelightError } from '@delightstack/utilities';
 import { countDocs, type ListableDb } from './db-list';
+import { isTeamPlan } from '#lib/teams.ts';
 
 interface AuthLite {
-	listOrgs(query: unknown): Promise<{ id: string; name?: string }[]>;
+	listOrgs(query: unknown): Promise<{ id: string; name?: string; plan?: number }[]>;
 	markOrgDeleted(id: string): Promise<void>;
 }
 
@@ -37,6 +38,10 @@ export async function handleOrgConsolidate(event: RequestEvent): Promise<Respons
 	if (!penv?.AUTH || !penv.MAILBOX || !active || !user_id) {
 		return DelightError.badRequest('No mailbox for this session').toResponse();
 	}
+	// Run from the personal mailbox only: "the active org" is the one never touched.
+	if (event.locals.org_is_team) {
+		return DelightError.badRequest('Run this from your own mailbox, not a team.').toResponse();
+	}
 
 	const auth = penv.AUTH.get(penv.AUTH.idFromName('main')) as unknown as AuthLite;
 	const owned = await auth.listOrgs({
@@ -48,6 +53,9 @@ export async function handleOrgConsolidate(event: RequestEvent): Promise<Respons
 	const kept: { id: string; reason: string }[] = [];
 
 	for (const org of owned) {
+		// Teams are shared mailboxes, never personal duplicates — an empty one is a
+		// team that hasn't connected an account yet.
+		if (isTeamPlan(org.plan)) continue;
 		if (org.id === active) {
 			kept.push({ id: org.id, reason: 'active mailbox' });
 			continue;

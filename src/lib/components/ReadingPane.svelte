@@ -8,7 +8,9 @@
 	import Sender from './Sender.svelte';
 	import { verifiedAvatarUrl } from '#lib/mail/avatar.svelte.ts';
 	import type { MailDatabaseClient } from '#lib/clients.ts';
-	import type { Message, Thread } from '#lib/schema.ts';
+	import type { Message, Thread, ThreadEvent } from '#lib/schema.ts';
+	import { useMailboxes } from '#lib/mail/mailboxes.svelte.ts';
+	import NoteComposer from './NoteComposer.svelte';
 	import type { ThreadActionName } from '#lib/mail/actions.ts';
 	import { docToText } from '#lib/mail/compose.ts';
 	import {
@@ -19,11 +21,14 @@
 	import { useScope } from '#lib/mail/scope.svelte.ts';
 	import { warmMessages, rememberMessages } from '#lib/mail/warm-threads.ts';
 	import MessageBody from './MessageBody.svelte';
+	import { orgHeaders, withOrg } from '#lib/mail/org-url.ts';
 
 	const scope = useScope();
 
 	interface Props {
 		db: MailDatabaseClient;
+		/** The team mailbox `db` belongs to; undefined for the personal one. */
+		org?: string;
 		threadId: string | null;
 		/** The thread under the list cursor, from the already-loaded list docs. Drives
 		 *  an INSTANT header/snippet on every cursor move (yazi-style): the reader
@@ -68,9 +73,12 @@
 		/** Whether this reader is the one on screen (the page keeps a hidden one
 		 *  for the incoming thread). Only the visible one marks mail read. */
 		onScreen?: boolean;
+		/** Assign the thread (team conversations): a member id, or null to unassign. */
+		onAssign?: (assignee_id: string | null) => void;
 	}
 	const {
 		db,
+		org,
 		threadId,
 		previewThread = null,
 		folder = null,
@@ -85,7 +93,80 @@
 		onReady,
 		holdSkeleton = false,
 		onScreen = true,
+		onAssign,
 	}: Props = $props();
+
+	// --- team conversations: timeline, assignment, presence ---
+	const mailboxes = useMailboxes();
+	/** The team mailbox this thread lives in; undefined in the personal one. */
+	const team = $derived(org ? mailboxes.byOrg(org) : undefined);
+	const members = $derived(mailboxes.members(team));
+	const assignee = $derived(
+		team ? (previewThread?.assignee_id as string | null | undefined) ?? null : null,
+	);
+	const assigneeName = $derived(mailboxes.nameOf(team, assignee));
+	const here = $derived(mailboxes.presenceOn(team, threadId));
+
+	// Comments and activity, shown between the messages by time.
+	const events = db.list(
+		'thread_event',
+		() =>
+			threadId
+				? {
+						where: { thread_id: { eq: threadId } },
+						order: [{ field: 'at', direction: 'ASC' }],
+						limit: 500,
+					}
+				: { where: { thread_id: { eq: '__none__' } }, limit: 1 },
+		{ debounce: 0 },
+	);
+	const timeline = $derived(
+		threadId
+			? ((events.items ?? []) as ThreadEvent[]).filter((e) => String(e.thread_id) === threadId)
+			: [],
+	);
+
+	// Tell teammates which conversation is on screen here.
+	$effect(() => {
+		const mb = team;
+		const tid = threadId;
+		if (!mb || !tid || !onScreen) return;
+		untrack(() => mailboxes.setViewing(mb, tid));
+		return () => mailboxes.setViewing(mb, null);
+	});
+
+	function eventLine(e: ThreadEvent): string {
+		const who = e.actor_id === mailboxes.me ? 'You' : e.actor_name || 'Someone';
+		const target =
+			e.target_id === mailboxes.me ? 'you' : e.target_id === e.actor_id ? 'themselves' : e.target_name;
+		switch (e.kind) {
+			case 'assigned':
+				return e.target_id === e.actor_id && e.actor_id === mailboxes.me
+					? 'You took this'
+					: `${who} assigned this to ${target ?? 'someone'}`;
+			case 'unassigned':
+				return `${who} unassigned this`;
+			case 'archived':
+				return `${who} archived this`;
+			case 'reopened':
+				return `${who} moved this to the inbox`;
+			case 'snoozed':
+				return `${who} snoozed this`;
+			case 'trashed':
+				return `${who} deleted this`;
+			case 'spam':
+				return `${who} marked this as spam`;
+			default:
+				return who;
+		}
+	}
+	async function deleteComment(e: ThreadEvent) {
+		try {
+			await db.delete('thread_event', String(e.id));
+		} catch (err) {
+			toast((err as Error).message || 'Couldn’t delete the comment.');
+		}
+	}
 
 	// Reactive query function — the search re-queries when the open thread changes.
 	// debounce 0: the library's default 150ms quiet window is for typing; here
@@ -121,6 +202,7 @@
 		// Same lifeline for the attachment handle: its only other reader (the
 		// chips markup) vanishes whenever the skeleton shows.
 		void attachmentDocs.status;
+		void events.status;
 		const tid = threadId;
 		if (!tid || status === 'loading' || status === 'refreshing') return;
 		if (items > 0) return;
@@ -494,7 +576,10 @@
 	// defaults (never on toggles), so opening a message never moves it between
 	// the stack and the flow (which would remount its body frame).
 	const STACK_MIN_THREAD = 5;
-	type Segment = { kind: 'msg'; m: Message } | { kind: 'stack'; key: string; msgs: Message[] };
+	type Segment =
+		| { kind: 'msg'; m: Message }
+		| { kind: 'stack'; key: string; msgs: Message[] }
+		| { kind: 'event'; e: ThreadEvent };
 	const segments = $derived.by((): Segment[] => {
 		const n = docs.length;
 		const out: Segment[] = [];
@@ -504,7 +589,14 @@
 			else for (const m of run) out.push({ kind: 'msg', m });
 			run = [];
 		};
+		// A team's comments and activity slot in by time; one also ends a folded run,
+		// so it's never hidden inside the "older messages" stack.
+		let ei = 0;
 		docs.forEach((m, i) => {
+			while (ei < timeline.length && (timeline[ei].at ?? 0) < (m.date ?? 0)) {
+				flush();
+				out.push({ kind: 'event', e: timeline[ei++] });
+			}
 			if (n >= STACK_MIN_THREAD && i > 0 && i < n - 2 && !expandedByDefault(m)) run.push(m);
 			else {
 				flush();
@@ -512,6 +604,7 @@
 			}
 		});
 		flush();
+		while (ei < timeline.length) out.push({ kind: 'event', e: timeline[ei++] });
 		return out;
 	});
 	/** Distinct sender names in a folded run, for the stack row's second line. */
@@ -662,7 +755,11 @@
 		if (!tid || !showMessages || veiled || !markReadActive || !onScreen) return;
 		if (untrack(() => markedThread) === tid) return;
 		const timer = setTimeout(() => {
-			const anyUnread = docs.some((m) => !m.is_read);
+			// In a team, message flags are shared; whether *you* have read it is the
+			// thread as the list shows it to you.
+			const anyUnread = team
+				? (previewThread?.unread_count ?? 0) > 0
+				: docs.some((m) => !m.is_read);
 			markedThread = tid;
 			if (anyUnread) void markRead(tid);
 		}, MARK_READ_DWELL_MS);
@@ -678,12 +775,16 @@
 	 * marked the thread read in Gmail).
 	 */
 	async function markRead(tid: string) {
-		// Optimistic: clear the list's unread badge within a frame.
-		void db.applyLocalPatch('thread', tid, { unread_count: 0 } as never).catch(() => {});
+		// Optimistic: clear the list's unread badge within a frame. In a team that's
+		// adding yourself to read_by; the shared count is everyone's.
+		const patch = team
+			? { read_by: [...new Set([...((previewThread?.read_by as string[] | null) ?? []), mailboxes.me])] }
+			: { unread_count: 0 };
+		void db.applyLocalPatch('thread', tid, patch as never).catch(() => {});
 		try {
 			const res = await fetch('/api/threads/actions', {
 				method: 'POST',
-				headers: { 'content-type': 'application/json' },
+				headers: { 'content-type': 'application/json', ...orgHeaders(org) },
 				body: JSON.stringify({ thread_ids: [tid], action: 'read' }),
 			});
 			if (!res.ok) throw new Error(String(res.status));
@@ -841,8 +942,13 @@
 							<span class="star" title="Starred"><Icon name="star" size={18} fill /></span>
 						{/if}
 					</div>
-					{#if threadAccount || messageCount > 1}
+					{#if threadAccount || messageCount > 1 || here.length}
 						<div class="head-meta">
+							{#each here as p (p.user_id)}
+								<span class="presence" class:replying={p.state === 'replying'}>
+									{p.user_name} is {p.state}
+								</span>
+							{/each}
 							{#if threadAccount}
 								<span class="acct">
 									<span class="dot" style:background={threadAccount.color}></span>
@@ -881,6 +987,37 @@
 													</span>
 												</ListItem>
 											{/each}
+										</List>
+									{/snippet}
+								</Button>
+							</Hint>
+						{/if}
+						{#if team && onAssign}
+							<span class="tb-gap"></span>
+							<Hint label={assignee === mailboxes.me ? 'Unassign me' : 'Assign to me'} keys={['A']}>
+								<Button
+									size="00"
+									dense
+									pill
+									translucent
+									class="neutral assign {assignee ? 'taken' : ''}"
+									popover_placement="bottom-start"
+									popover_close_on_inside_click>
+									<Icon name={assignee ? 'user' : 'user-plus'} size={15} /><span class="pill-label"
+										>{assigneeName ?? 'Assign'}</span>
+									{#snippet menu()}
+										<List>
+											{#each members as mbr (mbr.id)}
+												<ListItem active={mbr.id === assignee} onclick={() => onAssign(mbr.id)}>
+													<span class="menu-row"
+														>{mbr.id === mailboxes.me ? `${mbr.name} (you)` : mbr.name}</span>
+												</ListItem>
+											{/each}
+											{#if assignee}
+												<ListItem onclick={() => onAssign(null)}>
+													<span class="menu-row">Unassign</span>
+												</ListItem>
+											{/if}
 										</List>
 									{/snippet}
 								</Button>
@@ -974,9 +1111,11 @@
 
 		{#if showMessages}
 			<div class="messages" class:veiled>
-				{#each segments as seg (seg.kind === 'msg' ? String(seg.m.id) : `stack:${seg.key}`)}
+				{#each segments as seg (seg.kind === 'msg' ? String(seg.m.id) : seg.kind === 'event' ? `event:${seg.e.id}` : `stack:${seg.key}`)}
 					{#if seg.kind === 'msg'}
 						{@render message(seg.m)}
+					{:else if seg.kind === 'event'}
+						{@render teamEvent(seg.e)}
 					{:else}
 						<Expand show={!unstacked}>
 							<div class="message">
@@ -1000,6 +1139,9 @@
 					{/if}
 				{/each}
 			</div>
+			{#if threadId}
+				<NoteComposer {db} threadId={String(threadId)} {members} me={mailboxes.me} team={!!team} />
+			{/if}
 		{/if}
 		{#if !showMessages || veiled}
 			<!-- Skeleton: the SAME message shell (avatar, sender, date, framed body) as
@@ -1023,6 +1165,32 @@
 	</article>
 {/if}
 
+<!-- A team conversation's timeline entry: a comment card (internal, never sent)
+     or a one-line record of who did what. -->
+{#snippet teamEvent(e: ThreadEvent)}
+	{#if e.kind === 'comment'}
+		<div class="note-row">
+		<section class="note" aria-label={team ? `Internal comment by ${e.actor_name}` : 'Private note'}>
+			<div class="note-head">
+				<Avatar name={e.actor_name ?? ''} size="1" />
+				<strong>{e.actor_id === mailboxes.me ? 'You' : e.actor_name}</strong>
+				<span class="note-tag">{team ? 'Internal' : 'Private note'}</span>
+				<span class="date" title={fmt(e.at ?? 0)}>{fmtShort(e.at ?? 0)}</span>
+				{#if e.actor_id === mailboxes.me}
+					<Button size="0000" transparent class="note-delete" onclick={() => deleteComment(e)}>Delete</Button>
+				{/if}
+			</div>
+			<p class="note-body">{e.body}</p>
+		</section>
+		</div>
+	{:else}
+		<p class="activity">
+			<span>{eventLine(e)}</span>
+			<span class="date" title={fmt(e.at ?? 0)}>{fmtShort(e.at ?? 0)}</span>
+		</p>
+	{/if}
+{/snippet}
+
 <!-- One message: a head that toggles it (hover, press, ripple) with per-message
      reply actions beside it, and a body that animates open and shut. -->
 {#snippet message(m: Message)}
@@ -1044,7 +1212,9 @@
 					     row loads). Closed: the opening words. -->
 					<Expand show={open && line !== ''}>
 						<span class="to">
-							{#if line === null}<span class="sk-line inline" style:width="120px"></span>{:else}{line}{/if}
+							{#if line === null}<span class="sk-line inline" style:width="120px"></span>{:else}{line}{/if}{#if team && m.sent_by?.name}<span class="sent-by"
+									> · sent by {m.sent_by.id === mailboxes.me ? 'you' : m.sent_by.name}</span
+								>{/if}
 						</span>
 					</Expand>
 					<Expand show={!open}>
@@ -1086,6 +1256,7 @@
 					<div class="body-surface" class:bare={bareBodies[id]}>
 						<MessageBody
 							messageId={id}
+							{org}
 							excerpt={m.text_excerpt ?? m.preview ?? ''}
 							hasHtml={hasHtmlBody(m)}
 							onTier={(tier) => (bareBodies[id] = tier !== 'design')}
@@ -1100,7 +1271,7 @@
 									pill
 									translucent
 									class="neutral att-chip"
-									href="/api/attachments/{encodeURIComponent(att.id)}"
+									href={withOrg(`/api/attachments/${encodeURIComponent(att.id)}`, org)}
 									target="_blank"
 									tooltip={att.filename || 'attachment'}>
 									<span class="att-icon">
@@ -1108,7 +1279,7 @@
 											<!-- Images preview themselves: the bytes endpoint serves
 											     raster types inline, so the chip's icon IS the file. -->
 											<img
-												src="/api/attachments/{encodeURIComponent(att.id)}"
+												src={withOrg(`/api/attachments/${encodeURIComponent(att.id)}`, org)}
 												alt=""
 												loading="lazy" />
 										{:else}
@@ -1486,6 +1657,72 @@
 	}
 	.messages > .message:first-child {
 		border-top: none;
+	}
+	/* --- team timeline: internal comments and activity lines --- */
+	/* Same column as a message, so notes line up with the mail around them. */
+	.note-row {
+		max-width: 76ch;
+		margin: var(--space-2) auto;
+		padding: 0 var(--space-5);
+	}
+	.note {
+		padding: var(--space-3);
+		border-radius: var(--radius-md);
+		/* Tinted so a note can never be mistaken for mail the customer saw. */
+		background: oklch(from var(--color-warning, oklch(0.8 0.15 85)) l c h / 0.12);
+		box-shadow: inset 0 0 0 1px oklch(from var(--color-warning, oklch(0.8 0.15 85)) l c h / 0.35);
+		@supports (corner-shape: squircle) {
+			corner-shape: squircle;
+			border-radius: calc(var(--radius-md) * 2);
+		}
+		&:hover :global(.note-delete) {
+			opacity: 1;
+			transition: none;
+		}
+		:global(.note-delete) {
+			opacity: 0;
+			transition: opacity 200ms;
+		}
+	}
+	.note-head {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		font-size: var(--font-size-0);
+		.date {
+			margin-left: auto;
+		}
+	}
+	.note-tag {
+		font-size: var(--font-size-00);
+		text-transform: uppercase;
+		letter-spacing: 0.06em;
+		color: var(--color-text-disabled);
+	}
+	.note-body {
+		margin: var(--space-2) 0 0;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+	}
+	.activity {
+		display: flex;
+		justify-content: center;
+		gap: var(--space-2);
+		max-width: 76ch;
+		margin: var(--space-2) auto;
+		padding: 0 var(--space-5);
+		font-size: var(--font-size-00);
+		color: var(--color-text-disabled);
+	}
+	.presence {
+		color: var(--color-text-muted, var(--color-text-disabled));
+		&.replying {
+			color: var(--color-warning-text, oklch(0.6 0.15 60));
+			font-weight: var(--font-weight-semibold, 600);
+		}
+	}
+	.sent-by {
+		color: var(--color-text-disabled);
 	}
 	/* Land a scrolled-to message just under the pinned action row. */
 	.message {

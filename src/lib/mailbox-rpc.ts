@@ -38,6 +38,16 @@ export interface ThreadAction {
 }
 
 /**
+ * The team member behind a request (session user). Passed to the mailbox when it
+ * acts on a team's shared mail, so it can record who did what and keep each
+ * member's read state; personal mailboxes never get one.
+ */
+export interface TeamActor {
+	id: string;
+	name: string;
+}
+
+/**
  * The subset of DatabaseServer + mail methods the app calls over RPC. `locals.db`
  * is a Durable Object stub, so EVERY method resolves asynchronously — even the
  * ones DatabaseServer implements synchronously.
@@ -91,9 +101,35 @@ export interface MailboxRpc {
 	/** Idempotent bulk ingest keyed on rfc822_message_id. */
 	ingestMessages(batch: unknown[]): Promise<{ ingested: number; skipped: number }>;
 	/** Apply an optimistic action to threads and enqueue provider write-back. */
-	applyThreadAction(action: ThreadAction, actor?: string): Promise<{ affected: string[] }>;
+	applyThreadAction(
+		action: ThreadAction,
+		actor?: string,
+		member?: TeamActor,
+	): Promise<{ affected: string[] }>;
+	/** Draft a reply to a conversation with Claude (plain text). */
+	draftReply(input: {
+		thread_id: string;
+		writer: string;
+		notes?: string;
+		team?: string;
+	}): Promise<{ ok: true; text: string; cost_usd: number } | { ok: false; error: string }>;
+	/** Push to specific team members' devices (a mention, an assignment). */
+	notifyMembers(
+		user_ids: string[],
+		payload: { title: string; body?: string; thread_id?: string },
+	): Promise<void>;
+	/** Assign team threads to a member (null unassigns). */
+	assignThreads(
+		thread_ids: string[],
+		assignee: TeamActor | null,
+		member: TeamActor,
+	): Promise<{ affected: string[] }>;
 	/** Queue an outbound message for the undo-send pipeline. */
-	enqueueSend(message: Partial<Message>, identity_id: string): Promise<{ message_id: string }>;
+	enqueueSend(
+		message: Partial<Message>,
+		identity_id: string,
+		member?: TeamActor,
+	): Promise<{ message_id: string }>;
 	/** Cancel a queued send within the undo window. */
 	undoSend(message_id: string): Promise<{ ok: boolean }>;
 	/** Create or update an autosaved draft. */

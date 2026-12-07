@@ -6,6 +6,7 @@
 import type { RequestEvent } from '@sveltejs/kit';
 import { DelightError } from '@delightstack/utilities';
 import { listDocs } from './db-list';
+import { teamMember } from './teams';
 
 function env(event: RequestEvent): App.CloudflareEnv | undefined {
 	return (event.platform as App.Platform | undefined)?.env;
@@ -35,14 +36,25 @@ export async function handlePushSubscribe(event: RequestEvent): Promise<Response
 	// `.searchable()`, so the DO's list() rejects it as an unknown filter property —
 	// filter the (small, per-mailbox) list in JS.
 	const existing = (
-		await listDocs<{ id: string; endpoint?: string }>(db, 'push_subscription', { limit: 100 })
+		await listDocs<{ id: string; endpoint?: string; user_id?: string }>(db, 'push_subscription', {
+			limit: 500,
+		})
 	).find((s) => s.endpoint === body.endpoint);
-	if (existing) return Response.json({ ok: true, id: existing.id });
+	// In a team the device belongs to a member: pushes go to the people they're for.
+	const user_id = teamMember(event)?.id;
+	if (existing) {
+		// A shared device whose subscription moved to another member follows them.
+		if (user_id && existing.user_id !== user_id) {
+			await db.update('push_subscription', existing.id, { user_id });
+		}
+		return Response.json({ ok: true, id: existing.id });
+	}
 	const row = await db.create('push_subscription', {
 		endpoint: body.endpoint,
 		keys: { p256dh: body.keys.p256dh, auth: body.keys.auth },
 		device_label: body.device_label ?? 'This device',
 		failed_count: 0,
+		...(user_id ? { user_id } : {}),
 	});
 	return Response.json({ ok: true, id: (row as { id: string }).id });
 }

@@ -19,7 +19,7 @@
 import { getContext, setContext } from 'svelte';
 import { toast } from '@delightstack/components';
 import type { Thread } from '#lib/schema.ts';
-import type { MailDatabaseClient } from '#lib/clients.ts';
+import type { Mailboxes } from './mailboxes.svelte';
 import { computeThreadPatch, type ThreadActionName, type ThreadStateForAction } from './actions';
 import { playTick } from './sound';
 
@@ -39,12 +39,11 @@ export class ActionManager {
 	/** Rows playing their exit animation — still rendered, sliding out. */
 	#leaving = $state<Set<string>>(new Set());
 	#undoStack: UndoEntry[] = [];
-	#db: MailDatabaseClient;
-	#fetch: typeof globalThis.fetch;
+	/** Each thread is written in the mailbox (personal or team) that holds it. */
+	#mailboxes: Mailboxes;
 
-	constructor(db: MailDatabaseClient, fetchFn: typeof globalThis.fetch = fetch) {
-		this.#db = db;
-		this.#fetch = fetchFn;
+	constructor(mailboxes: Mailboxes) {
+		this.#mailboxes = mailboxes;
 	}
 
 	isRemoved(id: string): boolean {
@@ -177,7 +176,10 @@ export class ActionManager {
 	 *  read folder='archive' and flipped the thread straight back to inbox. */
 	#moveLocal(ids: string[], folder: string): void {
 		for (const id of ids) {
-			void this.#db.applyLocalPatch('thread', id, { folder } as never).catch(() => {});
+			void this.#mailboxes
+				.forThread(id)
+				.db.applyLocalPatch('thread', id, { folder } as never)
+				.catch(() => {});
 		}
 	}
 
@@ -216,6 +218,45 @@ export class ActionManager {
 		this.#removed = removed;
 	}
 
+	/**
+	 * Assign team threads to a member (null unassigns). Shows at once; the server
+	 * checks the assignee is in the team and logs it on each conversation.
+	 */
+	async assign(threads: Thread[], assignee_id: string | null, label: string): Promise<void> {
+		const ids = threads.map((t) => String(t.id));
+		if (!ids.length) return;
+		const patches = new Map(this.#patches);
+		for (const id of ids) patches.set(id, { ...(patches.get(id) ?? {}), assignee_id });
+		this.#patches = patches;
+		const groups = new Map<ReturnType<Mailboxes['forThread']>, string[]>();
+		for (const id of ids) {
+			const mailbox = this.#mailboxes.forThread(id);
+			if (mailbox.kind !== 'team') continue;
+			groups.set(mailbox, [...(groups.get(mailbox) ?? []), id]);
+		}
+		try {
+			await Promise.all(
+				[...groups].map(async ([mailbox, thread_ids]) => {
+					const res = await mailbox.fetch('/api/threads/assign', {
+						method: 'POST',
+						headers: { 'content-type': 'application/json' },
+						body: JSON.stringify({ thread_ids, assignee_id }),
+					});
+					if (!res.ok) {
+						const body = (await res.json().catch(() => ({}))) as { message?: string };
+						throw new Error(body.message || `${res.status}`);
+					}
+				}),
+			);
+			toast(label);
+		} catch (err) {
+			this.#clearPatch(ids);
+			toast(`Couldn't assign: ${(err as Error).message}`);
+			return;
+		}
+		setTimeout(() => this.#clearPatch(ids), OVERLAY_TTL);
+	}
+
 	#patchFlags(ids: string[], patch: ReturnType<typeof computeThreadPatch>): void {
 		const patches = new Map(this.#patches);
 		for (const id of ids) {
@@ -241,20 +282,30 @@ export class ActionManager {
 		if (this.#undoStack.length > 20) this.#undoStack.shift();
 	}
 
+	/** One request per mailbox the threads live in (a selection can span several). */
 	async #post(
 		ids: string[],
 		action: string,
 		opts: { folder?: string; label_id?: string },
 	): Promise<void> {
-		const res = await this.#fetch('/api/threads/actions', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({ thread_ids: ids, action, ...opts }),
-		});
-		if (!res.ok) {
-			const body = (await res.json().catch(() => ({}))) as { message?: string };
-			throw new Error(body.message || `${res.status}`);
+		const groups = new Map<ReturnType<Mailboxes['forThread']>, string[]>();
+		for (const id of ids) {
+			const mailbox = this.#mailboxes.forThread(id);
+			groups.set(mailbox, [...(groups.get(mailbox) ?? []), id]);
 		}
+		await Promise.all(
+			[...groups].map(async ([mailbox, thread_ids]) => {
+				const res = await mailbox.fetch('/api/threads/actions', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({ thread_ids, action, ...opts }),
+				});
+				if (!res.ok) {
+					const body = (await res.json().catch(() => ({}))) as { message?: string };
+					throw new Error(body.message || `${res.status}`);
+				}
+			}),
+		);
 	}
 }
 
@@ -312,11 +363,8 @@ function undoLabel(action: ThreadActionName, n: number): string {
 }
 
 const KEY = Symbol('actions');
-export function provideActions(
-	db: MailDatabaseClient,
-	fetchFn?: typeof globalThis.fetch,
-): ActionManager {
-	const mgr = new ActionManager(db, fetchFn);
+export function provideActions(mailboxes: Mailboxes): ActionManager {
+	const mgr = new ActionManager(mailboxes);
 	setContext(KEY, mgr);
 	return mgr;
 }

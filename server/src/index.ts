@@ -55,7 +55,9 @@ export class AuthServer extends BaseAuthDatabaseServer {
 			issuer: 'delightmail',
 			permissions: ['owner', 'admin', 'member'],
 			oauth_scopes: [],
-			entitlements: ['ai', 'push', 'domains'],
+			// Must match ENTITLEMENTS in src/lib/teams.ts (an entitlement's bit is its
+			// index; `team` marks a shared-inbox org). Append only.
+			entitlements: ['ai', 'push', 'domains', 'team'],
 			// Granted to whoever creates an org. Must be one of `permissions` above:
 			// the default is 'org:admin', which isn't, so it encoded to a bitfield of
 			// 0 and left every mailbox owner with no permissions in their own mailbox.
@@ -67,10 +69,52 @@ export class AuthServer extends BaseAuthDatabaseServer {
 	}
 }
 
-/** WebSocket DO — one room per user (org). Relays entity + custom mail events. */
+/**
+ * WebSocket DO — one room per mailbox (org). Relays entity + custom mail events,
+ * and, in a team, who is looking at or replying to which conversation.
+ *
+ * Presence is relayed, never stored: each client repeats its state every few
+ * seconds and the others expire it, so a closed tab simply goes quiet. The
+ * user id and name come from the session the app worker verified when the
+ * socket opened — a client can't speak for anyone else.
+ */
 export class AppWebsocketServer extends WebsocketServer {
 	constructor(ctx: DurableObjectState, env: Env) {
-		super({}, ctx, env as never);
+		super(
+			{
+				rate_limit: { ephemeral_events: ['presence:'] },
+				onMessage: (message, session, server) => {
+					if (message.event !== 'presence:update') return;
+					const user_id = session.meta?.user_id;
+					if (!user_id) return;
+					const raw = message as { thread_id?: unknown; state?: unknown };
+					const thread_id =
+						typeof raw.thread_id === 'string' && raw.thread_id.length <= 64 ? raw.thread_id : null;
+					const state = raw.state === 'replying' || raw.state === 'viewing' ? raw.state : 'idle';
+					server.broadcast({
+						event: 'presence:update',
+						user_id,
+						user_name: session.meta?.user_name ?? '',
+						ws_session_id: session.ws_session_id,
+						thread_id: state === 'idle' ? null : thread_id,
+						state,
+					});
+				},
+				onDisconnect: (session, server) => {
+					if (!session.meta?.user_id) return;
+					server.broadcast({
+						event: 'presence:update',
+						user_id: session.meta.user_id,
+						user_name: session.meta.user_name ?? '',
+						ws_session_id: session.ws_session_id,
+						thread_id: null,
+						state: 'idle',
+					});
+				},
+			},
+			ctx,
+			env as never,
+		);
 	}
 }
 

@@ -12,8 +12,40 @@ export async function isPushSupported(): Promise<boolean> {
 	);
 }
 
-export async function enablePush(): Promise<{ ok: boolean; reason?: string }> {
-	if (!(await isPushSupported())) return { ok: false, reason: 'Push is not supported on this device.' };
+/**
+ * Register this device's existing push subscription with each team mailbox, so
+ * team mail, mentions and assignments reach it too. Silent and idempotent: does
+ * nothing until the user has turned push on (Settings › Appearance).
+ */
+export async function shareSubscription(team_fetches: Array<typeof fetch>): Promise<void> {
+	if (!team_fetches.length || !(await isPushSupported())) return;
+	if (Notification.permission !== 'granted') return;
+	const reg = await navigator.serviceWorker.getRegistration();
+	const sub = await reg?.pushManager.getSubscription();
+	if (!sub) return;
+	await Promise.all(team_fetches.map((f) => register(f, sub).catch(() => false)));
+}
+
+async function register(fetcher: typeof fetch, sub: PushSubscription): Promise<boolean> {
+	const json = sub.toJSON() as { endpoint?: string; keys?: { p256dh?: string; auth?: string } };
+	const res = await fetcher('/api/push/subscribe', {
+		method: 'POST',
+		headers: { 'content-type': 'application/json' },
+		body: JSON.stringify({
+			endpoint: json.endpoint,
+			keys: json.keys,
+			device_label: navigator.platform || 'This device',
+		}),
+	});
+	return res.ok;
+}
+
+/** Turn push on for this device: the personal mailbox, and each team's (`team_fetches`). */
+export async function enablePush(
+	team_fetches: Array<typeof fetch> = [],
+): Promise<{ ok: boolean; reason?: string }> {
+	if (!(await isPushSupported()))
+		return { ok: false, reason: 'Push is not supported on this device.' };
 
 	const vapidRes = await fetch('/api/push/vapid');
 	if (!vapidRes.ok) return { ok: false, reason: 'Push is not configured on this instance.' };
@@ -31,17 +63,9 @@ export async function enablePush(): Promise<{ ok: boolean; reason?: string }> {
 			applicationServerKey: urlBase64ToUint8Array(publicKey) as BufferSource,
 		}));
 
-	const json = sub.toJSON() as { endpoint?: string; keys?: { p256dh?: string; auth?: string } };
-	const res = await fetch('/api/push/subscribe', {
-		method: 'POST',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify({
-			endpoint: json.endpoint,
-			keys: json.keys,
-			device_label: navigator.platform || 'This device',
-		}),
-	});
-	if (!res.ok) return { ok: false, reason: 'Could not register the subscription.' };
+	if (!(await register(fetch, sub)))
+		return { ok: false, reason: 'Could not register the subscription.' };
+	await Promise.all(team_fetches.map((f) => register(f, sub).catch(() => false)));
 	return { ok: true };
 }
 

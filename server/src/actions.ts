@@ -78,6 +78,13 @@ export function applyThreadActionLocal(db: DbLike, req: ThreadActionRequest): st
 			// Delete-forever hard-deletes locally after moving to trash on the
 			// provider. Tombstoned deletes so every device drops the rows too.
 			for (const id of message_ids) ops.push({ delete: { type: 'message', id } });
+			// A team conversation's comments and activity go with it.
+			const event_ids = (
+				db.exec(`SELECT id FROM thread_event WHERE thread_id = ?`, thread_id) as Array<{
+					id: string;
+				}>
+			).map((r) => r.id);
+			for (const id of event_ids) ops.push({ delete: { type: 'thread_event', id } });
 			ops.push({ delete: { type: 'thread', id: thread_id } });
 		} else {
 			const threadUpdate: Record<string, unknown> = {};

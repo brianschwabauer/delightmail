@@ -7,6 +7,7 @@ import type { RequestEvent } from '@sveltejs/kit';
 import { DelightError } from '@delightstack/utilities';
 import { renderHTML, renderText } from '@delightstack/editor/render';
 import type { Address } from '#lib/schema.ts';
+import { teamMember } from './teams';
 
 interface SendAttachment {
 	r2_key: string;
@@ -76,6 +77,7 @@ export async function handleSend(event: RequestEvent): Promise<Response> {
 			attachments: attachments.slice(0, 30),
 		} as never,
 		body.identity_id,
+		teamMember(event),
 	);
 	return Response.json(result);
 }

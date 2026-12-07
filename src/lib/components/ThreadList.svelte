@@ -35,6 +35,9 @@
 		/** The user just cleared the last inbox thread THIS session — the empty
 		 *  state earns a small ceremony instead of appearing cold. */
 		celebrate?: boolean;
+		/** Who a team conversation is assigned to ("You" for the signed-in member);
+		 *  undefined when unassigned or not a team conversation. */
+		assigneeOf?: (thread: Thread) => string | undefined;
 	}
 	let {
 		docs,
@@ -52,6 +55,7 @@
 		leaving = new Set(),
 		view = 'inbox',
 		celebrate = false,
+		assigneeOf,
 	}: Props = $props();
 
 	// Ten minutes of copywriting is the cheapest personality an app can buy.
@@ -300,6 +304,13 @@
 							{#if t.has_attachments}<span class="clip" aria-hidden="true"><Icon name="paperclip" size={12} /></span>{/if}
 							{#if t.starred}<span class="star" aria-hidden="true"><Icon name="star" size={12} fill /></span>{/if}
 							<span class="time">{fmtTime(t.last_message_at)}</span>
+							{#if assigneeOf?.(t)}
+								{@const assignee = assigneeOf(t) ?? ''}
+								<span
+									class="assignee"
+									class:mine={assignee === 'You'}
+									title="Assigned to {assignee === 'You' ? 'you' : assignee}">{assignee.trim()[0]?.toUpperCase()}</span>
+							{/if}
 						</div>
 						<div class="line2" class:stacked>
 							<span class="subject">{t.subject || '(no subject)'}</span>
@@ -552,6 +563,24 @@
 		align-items: center;
 		color: var(--color-warning);
 		flex-shrink: 0;
+	}
+	/* Who has a team conversation: an initial, filled when it's yours. */
+	.assignee {
+		flex-shrink: 0;
+		display: grid;
+		place-items: center;
+		width: 16px;
+		height: 16px;
+		border-radius: 50%;
+		font-size: 0.6rem;
+		font-weight: var(--font-weight-semibold, 600);
+		color: var(--color-text-disabled);
+		box-shadow: inset 0 0 0 1px var(--color-border);
+		&.mine {
+			color: var(--color-primary);
+			background: var(--dm-accent-soft);
+			box-shadow: none;
+		}
 	}
 	.time {
 		margin-left: auto;

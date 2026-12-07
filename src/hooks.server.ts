@@ -21,6 +21,21 @@ import { createMailHandle } from '#lib/server/mail-handle.ts';
 import { reportEnvOnce } from '#lib/server/env-check.ts';
 import { isDevEnv } from '#lib/server/is-dev.ts';
 import { limitMagicLink, type RateLimiterNamespace } from '#lib/server/rate-limit.ts';
+import {
+	handleTeams,
+	invitationAllowsEmail,
+	isRevoked,
+	noteAuthor,
+	teamMember,
+} from '#lib/server/teams.ts';
+import {
+	canAdmin,
+	ENTITLEMENTS,
+	isTeamOrg,
+	isTeamPlan,
+	PERMISSIONS,
+	type SessionOrg,
+} from '#lib/teams.ts';
 
 // A valid 64-char hex secret for dev only; production MUST set JWT_KEY_SECRET.
 const DEV_SECRET = '00000000000000000000000000000000000000000000000000000000deadbeef';
@@ -153,13 +168,20 @@ const signupGateHandle: Handle = async ({ event, resolve }) => {
 
 	// Peek the email without consuming the body (clone).
 	let email = '';
+	let invitation_id = '';
 	try {
-		const body = (await event.request.clone().json()) as { email?: string };
+		const body = (await event.request.clone().json()) as { email?: string; invitation_id?: string };
 		email = typeof body?.email === 'string' ? body.email : '';
+		invitation_id = typeof body?.invitation_id === 'string' ? body.invitation_id : '';
 	} catch {
 		/* not JSON — let auth handle validation */
 	}
-	if (email && !signupAllowed(email)) {
+	// Someone invited to a team may sign up even when the instance is closed, but
+	// only as the exact address the invitation was sent to: the invitation proves
+	// an admin asked for that person, and the emailed link proves they own it.
+	const invited =
+		!!email && !!invitation_id && (await invitationAllowsEmail(penv, invitation_id, email));
+	if (email && !invited && !signupAllowed(email)) {
 		// Only OWNER_EMAIL addresses (or anyone, when SIGNUPS_ENABLED) may hold an
 		// account here, and an address with no account can never sign in, so gating
 		// the sign-in request gates account creation too.
@@ -247,10 +269,15 @@ const emailLinkHandle: Handle = async ({ event, resolve }) => {
 	return new Response(null, { status: 303, headers });
 };
 
-type SessionOrgs = { org?: Record<string, { p?: number }> } | null;
+type SessionOrgs = { org?: Record<string, SessionOrg> } | null;
 
 /**
  * Which org this request acts on, chosen from the ones carried in the session JWT.
+ *
+ * A request names a team mailbox explicitly (`Org-ID` header, or `?org=` where a
+ * header can't be sent: websockets, iframes, images). Without one it gets the
+ * user's **personal** mailbox — never a team, so nothing that predates teams can
+ * land in a shared inbox by accident.
  *
  * Must be **stable**: the mailbox DO is keyed by org_id, so a resolver that returned
  * a different org from one request to the next would silently hand out a different
@@ -264,12 +291,19 @@ function pickOrg(event: RequestEvent, session: SessionOrgs): string | null {
 	if (!ids.length) return null;
 
 	// An explicit choice still wins — but only if the session actually grants it.
-	// (No route in this app carries an :org_id param, so there's nothing to read there.)
 	const explicit = event.url.searchParams.get('org') || event.request.headers.get('Org-ID');
 	if (explicit && explicit !== 'null' && ids.includes(explicit)) return explicit;
 
-	const owned = ids.filter((id) => (orgs[id]?.p ?? 0) !== 0);
-	return (owned.length ? owned : ids).sort()[0];
+	const personal = ids.filter((id) => !isTeamOrg(orgs[id]));
+	const owned = personal.filter((id) => (orgs[id]?.p ?? 0) !== 0);
+	const pool = owned.length ? owned : personal;
+	// Null when the user belongs only to teams: orgHandle then provisions their
+	// personal mailbox.
+	return pool.length ? pool.sort()[0] : null;
+}
+
+function hasPersonalOrg(session: SessionOrgs): boolean {
+	return Object.values(session?.org ?? {}).some((o) => !isTeamOrg(o));
 }
 
 // ---------------------------------------------------------------------------
@@ -278,9 +312,9 @@ function pickOrg(event: RequestEvent, session: SessionOrgs): string | null {
 const auth_config = defineAuthConfig({
 	secret: resolveAuthSecret(),
 	issuer: 'delightmail',
-	permissions: ['owner', 'admin', 'member'] as const,
+	permissions: PERMISSIONS,
 	oauth_scopes: [] as const,
-	entitlements: ['ai', 'push', 'domains'] as const,
+	entitlements: ENTITLEMENTS,
 	dev: isDevEnv(),
 	// The library defaults this to 'org:admin', which is not one of our permissions,
 	// so the owner of a new org was encoded with a permission bitfield of 0 — no
@@ -423,7 +457,7 @@ async function provisionOrg(
 	// stamps them on insert. Narrow the three methods we need by hand.
 	const auth = authServer(event) as unknown as
 		| {
-				listOrgs(query: unknown): Promise<{ id: string }[]>;
+				listOrgs(query: unknown): Promise<{ id: string; plan?: number }[]>;
 				createOrg(org: Record<string, unknown>): Promise<{ id: string }>;
 				refreshSession(
 					jti: string,
@@ -434,12 +468,13 @@ async function provisionOrg(
 	if (!auth) return null;
 
 	// Find-or-create. A previous attempt may have created the org and then failed
-	// to land the refreshed cookie, so never blindly create a second one.
+	// to land the refreshed cookie, so never blindly create a second one. Teams the
+	// user created don't count: they're shared, not their mailbox.
 	const owned = await auth.listOrgs({
 		where: { key: 'owner_id', is: '=', value: session.uid },
-		limit: 1,
+		limit: 100,
 	});
-	const existing = Array.isArray(owned) ? owned[0] : undefined;
+	const existing = Array.isArray(owned) ? owned.find((o) => !isTeamPlan(o.plan)) : undefined;
 
 	const org = existing
 		? existing
@@ -457,11 +492,11 @@ async function provisionOrg(
 		user_agent: event.request.headers.get('user-agent') ?? undefined,
 	});
 
-	// Never hand back a session that still can't see an org: the caller redirects on
-	// success, and redirecting to a request that will provision all over again is an
+	// Never hand back a session that still can't see its mailbox: the caller redirects
+	// on success, and redirecting to a request that will provision all over again is an
 	// infinite loop — which is exactly what shipped when org resolution could return
 	// null for a user who *did* have orgs.
-	if (!Object.keys(refreshed.decoded_jwt.org ?? {}).length) {
+	if (!hasPersonalOrg(refreshed.decoded_jwt as SessionOrgs)) {
 		throw new Error(`refreshed session for ${session.uid} still carries no org`);
 	}
 	return { org_id: org.id, jwt: refreshed.jwt };
@@ -469,7 +504,9 @@ async function provisionOrg(
 
 const orgHandle: Handle = async ({ event, resolve }) => {
 	const locals = event.locals as AuthLocals & App.Locals;
-	if (!locals.session || locals.org_id) return resolve(event);
+	// Belonging to a team is not a mailbox of one's own: someone who joined by
+	// invitation still gets their personal mailbox here.
+	if (!locals.session || hasPersonalOrg(locals.session as SessionOrgs)) return resolve(event);
 
 	let provisioned: { org_id: string; jwt: string } | null = null;
 	try {
@@ -499,8 +536,9 @@ const orgHandle: Handle = async ({ event, resolve }) => {
 	}
 
 	// An API call: no document to rebuild, so patch the org onto locals in place.
-	// appHandle runs after this and derives locals.db from locals.org_id.
-	locals.org_id = provisioned.org_id;
+	// appHandle runs after this and derives locals.db from locals.org_id. A request
+	// that named a team keeps it.
+	if (!locals.org_id) locals.org_id = provisioned.org_id;
 	const response = await resolve(event);
 	response.headers.append('set-cookie', cookie);
 	return response;
@@ -518,6 +556,24 @@ const appHandle: Handle = async ({ event, resolve }) => {
 	const locals = event.locals as AuthLocals & App.Locals;
 	event.locals.kv = penv.KV;
 	event.locals.r2 = penv.R2;
+
+	// The caller's role in the org this request acts on, and whether it's a team.
+	const session_org = (locals.session as SessionOrgs)?.org?.[locals.org_id ?? ''];
+	locals.org_permission = session_org?.p ?? 0;
+	locals.org_is_team = isTeamOrg(session_org);
+
+	// Membership is read from the session JWT, which stays valid for up to an hour
+	// after someone is removed from a team. Removal writes a revocation marker, and
+	// a revoked member loses the mailbox now rather than at their next refresh.
+	if (
+		locals.org_is_team &&
+		locals.org_id &&
+		locals.session &&
+		(await isRevoked(penv.KV, locals.org_id, locals.session.uid))
+	) {
+		// A team is only ever reached by naming it, so this request was for the team.
+		return DelightError.forbidden('You are no longer a member of this team.').toResponse();
+	}
 
 	const org_id = locals.org_id;
 	let _cached_db: App.Locals['db'];
@@ -566,7 +622,63 @@ const websocketHandle = createWebsocketHandle({
 // two-way-sync mapping. Both are server-set. rfc822_message_id is intentionally
 // NOT stripped — it's a required field a client-side draft must supply, and a
 // forged value only affects that client's own per-account ingest dedupe (harmless).
-const MESSAGE_SERVER_FIELDS = ['body_keys', 'provider_ids'];
+const MESSAGE_SERVER_FIELDS = ['body_keys', 'provider_ids', 'sent_by'];
+const THREAD_SERVER_FIELDS = ['assignee_id', 'read_by'];
+const COMMENT_MAX = 10_000;
+
+/** The writable parts of a member_pref row, bounded. */
+function cleanMemberPref(data: Record<string, unknown>): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	if (typeof data.inbox === 'string') out.inbox = data.inbox;
+	if (Array.isArray(data.identities)) {
+		out.identities = data.identities.slice(0, 50).flatMap((raw) => {
+			const i = raw as { identity_id?: unknown; name?: unknown; signature_doc?: unknown };
+			if (typeof i?.identity_id !== 'string') return [];
+			return [
+				{
+					identity_id: i.identity_id,
+					...(typeof i.name === 'string' ? { name: i.name.trim().slice(0, 100) } : {}),
+					...(typeof i.signature_doc === 'string'
+						? { signature_doc: i.signature_doc.slice(0, 20_000) }
+						: {}),
+				},
+			];
+		});
+	}
+	return out;
+}
+
+/** The writable parts of a template, bounded. */
+function cleanTemplate(data: Record<string, unknown>): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	if (typeof data.name === 'string') {
+		const name = data.name.trim().slice(0, 120);
+		if (!name) throw DelightError.badRequest('Give the template a name.');
+		out.name = name;
+	}
+	if (typeof data.body_doc === 'string') {
+		if (data.body_doc.length > 100_000) throw DelightError.badRequest('That template is too long.');
+		out.body_doc = data.body_doc;
+	}
+	if (typeof data.body_text === 'string') out.body_text = data.body_text.slice(0, 20_000);
+	return out;
+}
+
+/** Only a template's author changes it — or, in a team, an admin. */
+function requireTemplateOwner(existing: unknown, event: RequestEvent): void {
+	const author = noteAuthor(event);
+	const created_by = (existing as { created_by?: string }).created_by;
+	const team_admin = event.locals.org_is_team && canAdmin(event.locals.org_permission);
+	// Personal templates belong to the mailbox's one user.
+	if (!event.locals.org_is_team || team_admin || (author && created_by === author.id)) return;
+	throw DelightError.forbidden('Only the person who made this template can change it.');
+}
+
+/** A note's mentions: distinct user ids, a sane number of them. */
+function cleanMentions(value: unknown): string[] {
+	if (!Array.isArray(value)) return [];
+	return [...new Set(value.filter((m): m is string => typeof m === 'string'))].slice(0, 20);
+}
 const ATTACHMENT_SERVER_FIELDS = ['r2_key', 'image_id'];
 
 /** Delete server-managed fields from a client CRUD payload, in place. */
@@ -576,6 +688,23 @@ function strip<T extends Record<string, unknown>>(data: T, fields: string[]): T 
 	return clean as T;
 }
 
+/**
+ * Writes that change how a mailbox is set up — its accounts, its settings, the
+ * addresses it sends as — are for owners and admins. Only checked in teams: a
+ * personal mailbox has one member, and orgs created before `org_admin_permission`
+ * was fixed carry a permission of 0 for their own owner.
+ */
+function requireAdmin({ event }: { event: RequestEvent }): void {
+	if (event.locals.org_is_team && !canAdmin(event.locals.org_permission)) {
+		throw new DelightError({ message: 'Only team admins can change this.', status: 403 });
+	}
+}
+
+/** Push subscriptions are per-device capability URLs: never synced or listed. */
+function denyRead(): never {
+	throw new DelightError({ message: 'Not available.', status: 403 });
+}
+
 const databaseHandle = createDatabaseHandle({
 	getDatabase: (event) => event.locals.db as never,
 	tables,
@@ -583,6 +712,20 @@ const databaseHandle = createDatabaseHandle({
 	hooks: {
 		ai_review: { beforeCreate: rejectClientWrite, beforeUpdate: rejectClientWrite },
 		outbox: { beforeCreate: rejectClientWrite, beforeUpdate: rejectClientWrite },
+		account: {
+			beforeCreate: (ctx) => requireAdmin(ctx),
+			beforeUpdate: (ctx) => requireAdmin(ctx),
+			beforeDelete: (ctx) => requireAdmin(ctx),
+		},
+		// In a team, everyone's devices would otherwise sync each other's endpoints.
+		push_subscription: {
+			beforeCreate: rejectClientWrite,
+			beforeUpdate: rejectClientWrite,
+			beforeDelete: rejectClientWrite,
+			beforeGet: denyRead,
+			beforeList: denyRead,
+			beforeSync: denyRead,
+		},
 		// An identity's `email` is the From on outbound mail. On the SMTP-relay
 		// transport the relay authenticates the connection, not the envelope, so a
 		// client-forged identity would let a user send as any address through the
@@ -591,7 +734,10 @@ const databaseHandle = createDatabaseHandle({
 		// but display name, signature, and the default flag belong to the user.
 		identity: {
 			beforeCreate: rejectClientWrite,
-			beforeUpdate: ({ data }) => {
+			beforeDelete: rejectClientWrite,
+			beforeUpdate: ({ data, event }) => {
+				// A team's identity is shared: its name and signature are everyone's.
+				requireAdmin({ event });
 				const allowed: Record<string, unknown> = {};
 				for (const f of ['name', 'signature_doc', 'is_default'] as const) {
 					if (f in (data as Record<string, unknown>))
@@ -605,13 +751,131 @@ const databaseHandle = createDatabaseHandle({
 			beforeCreate: ({ data }) => strip(data, MESSAGE_SERVER_FIELDS),
 			beforeUpdate: ({ data }) => strip(data, MESSAGE_SERVER_FIELDS),
 		},
-		attachment: {
-			beforeCreate: ({ data }) => strip(data, ATTACHMENT_SERVER_FIELDS),
-			beforeUpdate: ({ data }) => strip(data, ATTACHMENT_SERVER_FIELDS),
+		// Assignment and per-member read state go through their endpoints, which
+		// check membership and record the change.
+		thread: {
+			beforeCreate: ({ data }) => strip(data, THREAD_SERVER_FIELDS),
+			beforeUpdate: ({ data }) => strip(data, THREAD_SERVER_FIELDS),
+		},
+		// A conversation's timeline. People write notes — in a team, comments its
+		// members share (with @mentions); in a personal mailbox, private notes.
+		// Everything else on it (who did what) is written by the mailbox itself.
+		// Who wrote a note and when always come from the session, never the request.
+		thread_event: {
+			beforeCreate: ({ data, event }) => {
+				const author = noteAuthor(event);
+				if (!author) throw DelightError.unauthorized('Sign in required');
+				const input = data as Record<string, unknown>;
+				const body = typeof input.body === 'string' ? input.body.trim() : '';
+				if (!body) throw DelightError.badRequest('Write something first.');
+				if (body.length > COMMENT_MAX) throw DelightError.badRequest('That note is too long.');
+				return {
+					thread_id: input.thread_id,
+					kind: 'comment',
+					body,
+					// Only a team has anyone to mention.
+					mentions: teamMember(event) ? cleanMentions(input.mentions) : [],
+					actor_id: author.id,
+					actor_name: author.name,
+					at: Date.now(),
+				} as never;
+			},
+			beforeUpdate: ({ data, existing, event }) => {
+				const author = noteAuthor(event);
+				const row = existing as { kind?: string; actor_id?: string };
+				if (!author || row.kind !== 'comment' || row.actor_id !== author.id) {
+					throw DelightError.forbidden('Only the author can edit a note.');
+				}
+				const body = typeof data.body === 'string' ? data.body.trim() : '';
+				if (!body || body.length > COMMENT_MAX) throw DelightError.badRequest('Invalid note.');
+				return {
+					body,
+					...(teamMember(event) && Array.isArray(data.mentions)
+						? { mentions: cleanMentions(data.mentions) }
+						: {}),
+				};
+			},
+			// Push to the people a team comment mentions (in-app, they get a toast).
+			afterCreate: async ({ data, event }) => {
+				const row = data as {
+					mentions?: string[];
+					actor_id?: string;
+					actor_name?: string;
+					body?: string;
+					thread_id?: string;
+				};
+				const to = (row.mentions ?? []).filter((id) => id !== row.actor_id);
+				if (!to.length || !event.locals.org_is_team || !event.locals.db) return;
+				try {
+					await event.locals.db.notifyMembers(to, {
+						title: `${row.actor_name || 'A teammate'} mentioned you`,
+						body: (row.body ?? '').slice(0, 140),
+						thread_id: String(row.thread_id ?? ''),
+					});
+				} catch (err) {
+					console.error('[notes] mention push failed:', err);
+				}
+			},
+			beforeDelete: ({ existing, event }) => {
+				const author = noteAuthor(event);
+				const row = existing as { kind?: string; actor_id?: string };
+				const own = !!author && row.actor_id === author.id;
+				const team_admin = event.locals.org_is_team && canAdmin(event.locals.org_permission);
+				if (row.kind !== 'comment' || !(own || team_admin)) {
+					throw DelightError.forbidden('Only the author or a team admin can delete a note.');
+				}
+			},
+		},
+		// A member's own settings in a team: they write only their own row, whose id
+		// is their user id.
+		member_pref: {
+			beforeCreate: ({ data, event }) => {
+				const member = teamMember(event);
+				if (!member) throw DelightError.forbidden('Member settings are for teams.');
+				// The row is keyed by the member's user id. The database only keeps an id
+				// the client sent, so it has to be sent — and it has to be their own.
+				if ((data as { id?: unknown }).id !== member.id) {
+					throw DelightError.badRequest('Save member settings under your own id.');
+				}
+				return { ...cleanMemberPref(data), id: member.id, user_id: member.id } as never;
+			},
+			beforeUpdate: ({ data, existing, event }) => {
+				const member = teamMember(event);
+				if (!member || (existing as { user_id?: string }).user_id !== member.id) {
+					throw DelightError.forbidden('You can only change your own settings.');
+				}
+				return cleanMemberPref(data);
+			},
+			beforeDelete: rejectClientWrite,
+		},
+		// Saved replies. Anyone in the mailbox can add one; the author or a team
+		// admin can change or remove it.
+		template: {
+			beforeCreate: ({ data, event }) => {
+				const author = noteAuthor(event);
+				if (!author) throw DelightError.unauthorized('Sign in required');
+				return { ...cleanTemplate(data), created_by: author.id, use_count: 0 } as never;
+			},
+			beforeUpdate: ({ data, existing, event }) => {
+				// Counting a use is open to everyone who inserts it, one at a time.
+				const keys = Object.keys(data);
+				if (keys.length === 1 && keys[0] === 'use_count') {
+					const current = Number((existing as { use_count?: number }).use_count ?? 0);
+					return { use_count: current + 1 };
+				}
+				requireTemplateOwner(existing, event);
+				return cleanTemplate(data);
+			},
+			beforeDelete: ({ existing, event }) => requireTemplateOwner(existing, event),
 		},
 		settings: {
 			// Settings is a singleton keyed 'main'.
-			beforeCreate: ({ data }) => ({ ...data, id: 'main' }),
+			beforeCreate: ({ data, event }) => {
+				requireAdmin({ event });
+				return { ...data, id: 'main' };
+			},
+			beforeUpdate: (ctx) => requireAdmin(ctx),
+			beforeDelete: rejectClientWrite,
 		},
 	},
 });
@@ -634,6 +898,24 @@ const aiHandle = createAiHandle({
 // 6. Mail — custom endpoints (accounts, send, body, unsubscribe, push…)
 // ---------------------------------------------------------------------------
 const mailHandle = createMailHandle();
+
+// ---------------------------------------------------------------------------
+// 6b. Teams — /api/teams/* (create, members, invitations). These change the org
+//     list inside the session JWT, so they re-issue the session cookie.
+// ---------------------------------------------------------------------------
+const teamsHandle: Handle = async ({ event, resolve }) => {
+	const p = event.url.pathname;
+	if (p !== '/api/teams' && !p.startsWith('/api/teams/')) return resolve(event);
+	try {
+		return await handleTeams(event, (response, jwt) => {
+			response.headers.append('set-cookie', serializeSessionCookie(auth_config, jwt));
+			return response;
+		});
+	} catch (err) {
+		console.error(`[teams] ${event.request.method} ${p} failed:`, err);
+		return DelightError.from(err).toResponse();
+	}
+};
 
 // Settings singleton: the generic CRUD get throws before the row exists, and
 // the DO's 404 loses its status across the RPC boundary — so a fresh mailbox
@@ -718,6 +1000,7 @@ export const handle = sequence(
 	settingsHandle,
 	databaseHandle as unknown as Handle,
 	aiHandle as unknown as Handle,
+	teamsHandle,
 	mailHandle,
 );
 

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { tick, onMount, getContext } from "svelte";
+	import { tick, onMount, onDestroy, getContext } from "svelte";
 	import { armUndoSend, takeUndoSend } from "#lib/mail/undo-send.ts";
 	import { Editor as EditorClass, defaultBlocks } from "@delightstack/editor";
 	// The package's generated Editor.svelte.d.ts has an internal name collision
@@ -34,9 +34,14 @@
 		docToText,
 		splitQuoteDoc,
 		withQuoteDoc,
+		textToDoc,
 	} from "#lib/mail/compose.ts";
 	import { resolveComposeIdentity } from "#lib/mail/identity.ts";
 	import { DraftAutosaver } from "#lib/mail/draft-autosave.ts";
+	import { fillTemplate, templateVars } from "#lib/mail/templates.ts";
+	import type { Template } from "#lib/schema.ts";
+	import { useMailboxes } from "#lib/mail/mailboxes.svelte.ts";
+	import type { Mailbox } from "#lib/clients.ts";
 
 	export interface ComposeInit {
 		/** What started this compose — sets the title. Omitted = a new message. */
@@ -52,6 +57,8 @@
 		thread_id?: string;
 		/** Set when editing an existing draft so autosave updates it in place. */
 		draft_id?: string;
+		/** The mailbox (org) holding `draft_id`, when there's no thread to tell. */
+		draft_org?: string;
 		/** Already-uploaded files to carry over (an undone send reopening). */
 		attachments?: Array<{ filename: string; size: number; mime_type: string; r2_key: string }>;
 	}
@@ -80,23 +87,45 @@
 		uploading: boolean;
 	}
 
-	const identities = db.list("identity", { limit: 50 });
+	// Every address the user can send as: their own and each team's. A message
+	// goes out through the mailbox that owns the address it's sent from.
+	const mailboxes = useMailboxes();
+	const identityLists = mailboxes.all.map((mb) => ({
+		mb,
+		list: mb.db.list("identity", { limit: 50 }),
+	}));
+	const identities = {
+		get items(): Identity[] {
+			return identityLists.flatMap((l) => l.list.items as Identity[]);
+		},
+	};
+	const identityMailbox = $derived(
+		new Map(
+			identityLists.flatMap((l) => l.list.items.map((i) => [String(i.id), l.mb] as const)),
+		),
+	);
 	// That list is the client index: id + email only. Name and signature live on
 	// the full rows, so load those once — the signature preview, the picker's
 	// names, and send() (which waits on this) read from here.
 	let identity_rows = $state<Identity[]>([]);
 	const identity_rows_ready = loadIdentityRows();
 	async function loadIdentityRows(): Promise<void> {
-		try {
-			const res = (await db
-				.list("identity", { limit: 50, sparse: false } as never)
-				.load()) as unknown as { hits?: Array<{ document?: Identity }> };
-			identity_rows = (res.hits ?? [])
-				.map((h) => h.document)
-				.filter((i): i is Identity => i != null);
-		} catch {
-			/* offline — no signature preview; send still goes out */
-		}
+		const loaded = await Promise.all(
+			mailboxes.all.map(async (mb) => {
+				try {
+					const res = (await mb.db
+						.list("identity", { limit: 50, sparse: false } as never)
+						.load()) as unknown as { hits?: Array<{ document?: Identity }> };
+					return (res.hits ?? [])
+						.map((h) => h.document)
+						.filter((i): i is Identity => i != null);
+				} catch {
+					/* offline — no signature preview; send still goes out */
+					return [];
+				}
+			}),
+		);
+		identity_rows = loaded.flat();
 	}
 	function identityRow(id: string | number | undefined): Identity | undefined {
 		return identity_rows.find((i) => String(i.id) === String(id));
@@ -196,6 +225,49 @@
 		(identities.items as Identity[]).find((i) => String(i.id) === identityId) ??
 			(identities.items[0] as Identity | undefined),
 	);
+	/** The mailbox the message is written in: the one owning the From address. */
+	const fromMailbox = $derived<Mailbox>(
+		identityMailbox.get(String(fromIdentity?.id)) ?? mailboxes.personal,
+	);
+	// --- collisions: two teammates answering the same customer ---
+	// A reply in a team conversation tells teammates you're writing, shows who else
+	// is, and stops a send that hasn't seen mail that arrived while you wrote.
+	// svelte-ignore state_referenced_locally
+	const replyMailbox = init.thread_id ? mailboxes.forThread(init.thread_id) : undefined;
+	// svelte-ignore state_referenced_locally
+	const replyThread = replyMailbox?.kind === "team" ? init.thread_id : undefined;
+	const alsoReplying = $derived(
+		mailboxes.presenceOn(replyMailbox, replyThread).filter((p) => p.state === "replying"),
+	);
+	const threadNow = replyThread
+		? replyMailbox!.db.list("thread", { where: { id: { in: [replyThread] } }, limit: 1 })
+		: undefined;
+	/** The conversation's latest message when compose opened (set on first answer). */
+	let seenUntil = $state<number | null>(null);
+	$effect(() => {
+		const t = threadNow?.items?.[0];
+		if (t && seenUntil === null) seenUntil = t.last_message_at ?? 0;
+	});
+	const newSinceOpen = $derived(
+		seenUntil !== null && (threadNow?.items?.[0]?.last_message_at ?? 0) > seenUntil,
+	);
+	/** Set by the first Send after new mail arrived: the second one sends. */
+	let sendAnyway = $state(false);
+	onMount(() => {
+		if (!replyThread) return;
+		mailboxes.setReplying(replyMailbox, replyThread);
+		return () => {
+			mailboxes.setReplying(replyMailbox, null);
+			threadNow?.destroy();
+		};
+	});
+
+	/** Where the autosaved draft lives. Switching From to another mailbox's
+	 *  address moves the draft there. */
+	// svelte-ignore state_referenced_locally
+	let draftMailbox: Mailbox | null = init.draft_id
+		? (mailboxes.byOrg(init.draft_org) ?? mailboxes.forThread(init.thread_id))
+		: null;
 
 	// The uncommitted text sitting in each recipient field. It lives inside the
 	// <Input>, which doesn't expose it — but its `input` events bubble, so we
@@ -245,7 +317,13 @@
 			hasContent,
 			save: async (id, final) => {
 				if (!fromIdentity) throw new Error("no identity to save under");
-				const res = await fetch("/api/drafts", {
+				const mb = fromMailbox;
+				if (id && draftMailbox && draftMailbox !== mb) {
+					// From moved to another mailbox: the draft follows it.
+					void draftMailbox.fetch(`/api/drafts/${encodeURIComponent(id)}`, { method: "DELETE" });
+					id = undefined;
+				}
+				const res = await mb.fetch("/api/drafts", {
 					method: "POST",
 					headers: { "content-type": "application/json" },
 					// keepalive lets the last save outlive a closing tab.
@@ -260,10 +338,11 @@
 					}),
 				});
 				if (!res.ok) throw new Error("draft save failed");
+				draftMailbox = mb;
 				return ((await res.json()) as { draft_id: string }).draft_id;
 			},
 			remove: async (id) => {
-				await fetch(`/api/drafts/${encodeURIComponent(id)}`, {
+				await (draftMailbox ?? fromMailbox).fetch(`/api/drafts/${encodeURIComponent(id)}`, {
 					method: "DELETE",
 				});
 			},
@@ -357,7 +436,10 @@
 	// Signature preview: shown below the body, swapped when the identity
 	// changes, and merged into the doc at send time without touching what's written.
 	const signatureDoc = $derived.by(() => {
-		const raw = identityRow(fromIdentity?.id)?.signature_doc;
+		// On a shared team address, your own signature wins over the team's.
+		const raw =
+			mailboxes.myIdentity(fromMailbox, fromIdentity ? String(fromIdentity.id) : undefined)
+				?.signature_doc ?? identityRow(fromIdentity?.id)?.signature_doc;
 		if (!raw) return null;
 		try {
 			return JSON.parse(raw) as { type: string; content?: unknown[] };
@@ -606,6 +688,120 @@
 		identityId = String(list[(idx + 1) % list.length].id);
 	}
 
+	// --- templates (saved replies) ---
+	// Your own, plus the team's when writing from a team address. Most-used first.
+	const templateLists = mailboxes.all.map((mb) => ({
+		mb,
+		list: mb.db.list("template", {
+			order: [{ field: "use_count", direction: "DESC" }],
+			limit: 100,
+		}),
+	}));
+	onDestroy(() => {
+		for (const { list } of templateLists) list.destroy();
+	});
+	const templates = $derived(
+		templateLists
+			.filter(({ mb }) => mb === mailboxes.personal || mb === fromMailbox)
+			.flatMap(({ mb, list }) => (list.items as Template[]).map((t) => ({ t, mb }))),
+	);
+
+	/** Who "I" am in a template: your name on this address, else the address's. */
+	function myName(): string {
+		const id = fromIdentity ? String(fromIdentity.id) : undefined;
+		if (fromMailbox.kind === "team") {
+			return (
+				mailboxes.myIdentity(fromMailbox, id)?.name ??
+				mailboxes.members(fromMailbox).find((m) => m.id === mailboxes.me)?.name ??
+				""
+			);
+		}
+		return identityRow(id)?.name ?? "";
+	}
+
+	function insertTemplate(t: Template, mb: Mailbox): void {
+		let doc: unknown;
+		try {
+			doc = JSON.parse(t.body_doc);
+		} catch {
+			toast("That template couldn’t be read.");
+			return;
+		}
+		const first = toAddresses(to)[0];
+		const filled = fillTemplate(doc, templateVars(first, { name: myName() }));
+		// An empty reply takes the template whole; otherwise it goes in at the cursor.
+		const empty = !docToText($state.snapshot(editor.doc)).trim();
+		editor.exec((state, dispatch) => {
+			const node = state.schema.nodeFromJSON(filled);
+			const { from, to: end } = empty
+				? { from: 0, to: state.doc.content.size }
+				: state.selection;
+			dispatch?.(state.tr.replaceWith(from, end, node.content).scrollIntoView());
+			return true;
+		});
+		editor.focus();
+		// The server counts it (most-used templates float to the top).
+		void mb.db.update("template", String(t.id), { use_count: 0 } as never).catch(() => {});
+	}
+
+	// --- AI draft: Claude writes the reply; anything typed first is its brief ---
+	let drafting = $state(false);
+	// svelte-ignore state_referenced_locally
+	const canDraft = !!init.thread_id && init.kind !== "forward";
+	async function draftWithAI(): Promise<void> {
+		if (!init.thread_id || drafting) return;
+		drafting = true;
+		const notes = docToText($state.snapshot(editor.doc)).trim();
+		try {
+			const mb = mailboxes.forThread(init.thread_id);
+			const res = await mb.fetch("/api/threads/draft-reply", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ thread_id: init.thread_id, notes }),
+			});
+			const body = (await res.json().catch(() => ({}))) as { text?: string; message?: string };
+			if (!res.ok || !body.text) throw new Error(body.message || "Couldn’t draft a reply.");
+			const doc = textToDoc(body.text);
+			// One transaction: Ctrl+Z brings back what you had typed.
+			editor.exec((state, dispatch) => {
+				const node = state.schema.nodeFromJSON(doc);
+				dispatch?.(state.tr.replaceWith(0, state.doc.content.size, node.content));
+				return true;
+			});
+			editor.focus("end");
+		} catch (err) {
+			toast((err as Error).message);
+		} finally {
+			drafting = false;
+		}
+	}
+
+	async function saveAsTemplate(): Promise<void> {
+		const doc = $state.snapshot(editor.doc);
+		const text = docToText(doc).trim();
+		if (!text) {
+			toast("Write the reply first, then save it as a template.");
+			return;
+		}
+		const name =
+			subject.trim().replace(/^((re|fwd?):\s*)+/i, "") || text.split("\n")[0].slice(0, 60);
+		const mb = fromMailbox;
+		try {
+			await mb.db.create("template", {
+				name,
+				body_doc: JSON.stringify(doc),
+				body_text: text.slice(0, 20_000),
+			} as never);
+			toast(
+				mb.kind === "team"
+					? `Saved “${name}” to ${mb.name}’s templates.`
+					: `Saved “${name}” as a template.`,
+			);
+		} catch (err) {
+			toast((err as Error).message || "Couldn’t save the template.");
+		}
+	}
+
 	// --- attachments ---
 	function totalBytes(): number {
 		return attachments.reduce((n, a) => n + a.size, 0);
@@ -631,7 +827,7 @@
 			try {
 				const form = new FormData();
 				form.set("file", file);
-				const res = await fetch("/api/attachments/upload", {
+				const res = await fromMailbox.fetch("/api/attachments/upload", {
 					method: "POST",
 					body: form,
 				});
@@ -672,6 +868,10 @@
 	}
 
 	async function send(): Promise<void> {
+		if (newSinceOpen && !sendAnyway) {
+			sendAnyway = true;
+			return;
+		}
 		// A recipient can still be sitting in a field as text — typed, complete, and
 		// never picked (clicking Send from a disabled state fires no blur). Commit
 		// those first so the message goes to who it looks like it's going to.
@@ -691,13 +891,20 @@
 			toast("Wait for attachments to finish uploading.");
 			return;
 		}
+		// Files are stored in the mailbox they were attached in, and a mailbox only
+		// sends its own. Changing From to another mailbox's address strands them.
+		const mb = fromMailbox;
+		if (attachments.some((a) => a.r2_key && !a.r2_key.startsWith(`${mb.org_id}/`))) {
+			toast(`Remove and re-attach the files to send them from ${fromIdentity.email}.`);
+			return;
+		}
 		sending = true;
 		try {
 			// The signature comes from the full identity rows — don't send without it.
 			await identity_rows_ready;
 			// Merge the identity's signature into the doc at send (WYSIWYG-neutral).
 			const doc = mergeSignatureDoc(withQuoteDoc(editor.doc, quote), signatureDoc);
-			const res = await fetch("/api/send", {
+			const res = await mb.fetch("/api/send", {
 				method: "POST",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify({
@@ -754,11 +961,12 @@
 					references: init.references,
 					thread_id: init.thread_id,
 					draft_id: message_id,
+					draft_org: mb.org_id,
 					attachments: attachments
 						.filter((a) => a.r2_key)
 						.map(({ filename, size, mime_type, r2_key }) => ({ filename, size, mime_type, r2_key })),
 				};
-				armUndoSend(undoSeconds, () => void undoSend(message_id, reopen));
+				armUndoSend(undoSeconds, () => void undoSend(mb, message_id, reopen));
 				toast("Sent.", {
 					duration: undoSeconds * 1000,
 					action: {
@@ -790,9 +998,9 @@
 		}
 	}
 
-	async function undoSend(message_id: string, reopen: ComposeInit): Promise<void> {
+	async function undoSend(mb: Mailbox, message_id: string, reopen: ComposeInit): Promise<void> {
 		try {
-			const res = await fetch(
+			const res = await mb.fetch(
 				`/api/send/${encodeURIComponent(message_id)}/undo`,
 				{
 					method: "POST",
@@ -935,7 +1143,10 @@
 											>
 												<span class="identity-opt">
 													<span>{i.email}</span>
-													{#if identityRow(i.id)?.name}<span class="identity-name"
+													{#if identityMailbox.get(String(i.id))?.kind === "team"}<span
+															class="identity-name"
+															>{identityMailbox.get(String(i.id))?.name}</span
+														>{:else if identityRow(i.id)?.name}<span class="identity-name"
 															>{identityRow(i.id)?.name}</span
 														>{/if}
 												</span>
@@ -951,6 +1162,19 @@
 						</span>
 					{/if}
 				</div>
+				{#if alsoReplying.length || newSinceOpen}
+					<!-- Shown only while it matters: someone else is answering too, or the
+					     customer wrote again after you started. -->
+					<div class="collision" role="status">
+						{#if newSinceOpen}
+							A new message arrived in this conversation while you were writing.
+							{sendAnyway ? "Send again to send anyway." : ""}
+						{:else}
+							{alsoReplying.map((p) => p.user_name).join(", ")}
+							{alsoReplying.length > 1 ? "are" : "is"} replying to this too.
+						{/if}
+					</div>
+				{/if}
 
 				<!-- To is always visible; Cc/Bcc slide open (delightstack <Expand>) when
 				     toggled instead of snapping in. Each is a delightstack <Input> in
@@ -1092,6 +1316,43 @@
 					hidden
 					onchange={onFilePicked}
 				/>
+				{#if canDraft}
+					<Button
+						icon
+						transparent
+						loading={drafting}
+						onclick={draftWithAI}
+						tooltip="Draft with AI — what you’ve typed becomes its brief"
+						aria-label="Draft with AI"
+					>
+						<Icon name="sparkles" size={18} />
+					</Button>
+				{/if}
+				<Button
+					icon
+					transparent
+					tooltip="Templates"
+					aria-label="Templates"
+					popover_placement="bottom-end"
+					popover_close_on_inside_click
+				>
+					<Icon name="file" size={18} />
+					{#snippet menu()}
+						<List>
+							{#each templates as { t, mb } (`${mb.org_id}:${t.id}`)}
+								<ListItem onclick={() => insertTemplate(t, mb)}>
+									<span class="identity-opt">
+										<span>{t.name}</span>
+										{#if mb.kind === "team"}<span class="identity-name">{mb.name}</span>{/if}
+									</span>
+								</ListItem>
+							{/each}
+							<ListItem onclick={saveAsTemplate}>
+								<span class="identity-opt"><span>Save this reply as a template</span></span>
+							</ListItem>
+						</List>
+					{/snippet}
+				</Button>
 				<Button
 					icon
 					transparent
@@ -1109,7 +1370,7 @@
 					onclick={send}
 					tooltip="Send (Ctrl+Enter)"
 				>
-					{sending ? "Sending…" : "Send"}
+					{sending ? "Sending…" : newSinceOpen && sendAnyway ? "Send anyway" : "Send"}
 				</Button>
 			</div>
 		{/snippet}
@@ -1117,6 +1378,12 @@
 </div>
 
 <style>
+	.collision {
+		padding: var(--space-2) var(--space-3);
+		font-size: var(--font-size-0);
+		color: var(--color-warning-text, oklch(0.55 0.14 60));
+		background: oklch(from var(--color-warning, oklch(0.8 0.15 85)) l c h / 0.12);
+	}
 	/* Fast, not absent: replace the Modal's built-in transitions (inline
 	   `animation`, which a stylesheet `!important` beats) with a 120ms
 	   fade + settle. Instant-but-easing reads as QUICK; a zero-frame appear

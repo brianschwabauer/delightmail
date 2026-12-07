@@ -4,6 +4,7 @@
  */
 import type { RequestEvent } from '@sveltejs/kit';
 import { DelightError } from '@delightstack/utilities';
+import { teamMember } from './teams';
 
 const VALID_ACTIONS = new Set([
 	'archive',
@@ -59,6 +60,37 @@ export async function handleThreadActions(event: RequestEvent): Promise<Response
 			snooze_until,
 		},
 		event.locals.user?.id,
+		teamMember(event),
 	);
+	return Response.json(result);
+}
+
+/**
+ * POST /api/threads/draft-reply { thread_id, notes? } — a reply draft from
+ * Claude, written as the signed-in person (or their team).
+ */
+export async function handleDraftReply(event: RequestEvent): Promise<Response> {
+	const db = event.locals.db;
+	if (!db) return DelightError.badRequest('No mailbox').toResponse();
+	const body = (await event.request.json().catch(() => null)) as {
+		thread_id?: unknown;
+		notes?: unknown;
+	} | null;
+	if (typeof body?.thread_id !== 'string' || !body.thread_id) {
+		return DelightError.badRequest('Which conversation?').toResponse();
+	}
+	const session = event.locals.session as { name?: string } | undefined;
+	const team = event.locals.org_is_team
+		? (event.locals.session as { org?: Record<string, { n?: string }> } | undefined)?.org?.[
+				event.locals.org_id ?? ''
+			]?.n
+		: undefined;
+	const result = await db.draftReply({
+		thread_id: body.thread_id,
+		writer: session?.name ?? '',
+		notes: typeof body.notes === 'string' ? body.notes : undefined,
+		team,
+	});
+	if (!result.ok) return DelightError.badRequest(result.error).toResponse();
 	return Response.json(result);
 }

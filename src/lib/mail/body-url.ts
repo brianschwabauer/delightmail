@@ -7,8 +7,14 @@
  * typesetting, the image rewrite): responses are cached immutable, so a new
  * version is the only way to reach bodies already cached on devices.
  */
+import { withOrg } from './org-url';
+
 export const BODY_VERSION = 7;
 
-export function bodyUrl(message_id: string, scheme: 'light' | 'dark'): string {
-	return `/api/messages/${encodeURIComponent(message_id)}/body?scheme=${scheme}&v=${BODY_VERSION}`;
+/** `org` names a team mailbox; leave it out for the personal one (see org-url.ts). */
+export function bodyUrl(message_id: string, scheme: 'light' | 'dark', org?: string): string {
+	return withOrg(
+		`/api/messages/${encodeURIComponent(message_id)}/body?scheme=${scheme}&v=${BODY_VERSION}`,
+		org,
+	);
 }

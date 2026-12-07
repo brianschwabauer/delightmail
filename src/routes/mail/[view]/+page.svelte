@@ -3,9 +3,13 @@
 	import { afterNavigate, goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { Button, Input, toast } from '@delightstack/components';
+	import { withOrg } from '#lib/mail/org-url.ts';
 	import { isMobile } from '#lib/mobile.ts';
 	import Icon from '#lib/components/Icon.svelte';
-	import { viewToQuery, viewTitle, folderOfView } from '#lib/mail/views.ts';
+	import { viewToQuery, viewTitle } from '#lib/mail/views.ts';
+	import { ThreadSource } from '#lib/mail/thread-source.svelte.ts';
+	import { mergeThreads } from '#lib/mail/merge-threads.ts';
+	import { useMailboxes } from '#lib/mail/mailboxes.svelte.ts';
 	import { parseSearchInput } from '#lib/mail/search-operators.ts';
 	import SnoozeChordMenu from '#lib/components/SnoozeChordMenu.svelte';
 	import { currentDensity, resolvedScheme, type Density } from '#lib/theme.ts';
@@ -29,6 +33,7 @@
 
 	const { data } = $props();
 	const { db, view } = $derived(data);
+	const mailboxes = useMailboxes();
 
 	const kb = useKeyboard();
 	const connection = connectionState(() => data.ws);
@@ -54,118 +59,47 @@
 	// pulled out of the raw input; the remainder is the free-text term.
 	const parsed = $derived(parseSearchInput(searchTerm));
 
-	// Pass a REACTIVE query function — the search class re-queries automatically
-	// when its reactive deps (view / search state) change. (Recreating the search
-	// or setting `.query` in an effect fights the class's own reactivity.)
-	const results = db.list('thread', () => {
-		if (!(searching && searchTerm)) return viewToQuery(view);
-		const q = viewToQuery(searchScope === 'all' ? 'search' : view);
-		const where: Record<string, unknown> = { ...(q.where ?? {}) };
-		if (parsed.folder) where.folder = { eq: parsed.folder };
-		if (parsed.starred) where.starred = true;
-		if (parsed.hasAttachment) where.has_attachments = true;
-		if (parsed.unread) where.unread_count = { gt: 0 };
-		return { ...q, where, term: parsed.term || undefined, limit: 200 };
-	});
-
-	// MESSAGE-scope search: the thread index only covers subject + participants,
-	// so "find that invoice" (body text) or from:alice need the message index —
-	// text_excerpt and from_text are indexed for exactly this. Hits map back to
-	// their threads and merge into the list below. text_excerpt is server-only, and
-	// naming it in `fields` is what routes this query to the server.
-	const messageHits = db.list('message', () => {
-		const active = searching && searchTerm && (parsed.term || parsed.from);
-		if (!active) return { where: { thread_id: { in: ['__none__'] } }, limit: 1 };
-		const where: Record<string, unknown> = {};
-		if (parsed.unread) where.is_read = false;
-		if (parsed.starred) where.is_starred = true;
-		const scopeFolder =
-			parsed.folder ?? (searchScope === 'folder' ? folderOfView(view) : undefined);
-		if (scopeFolder) where.folder = { eq: scopeFolder };
-		return {
-			term: parsed.term || parsed.from,
-			fields: ['subject', 'from_text', 'text_excerpt'],
-			where: Object.keys(where).length ? where : undefined,
-			limit: 200,
-		};
-	});
-	// ATTACHMENT-name search: "the lease pdf" should find the mail carrying
-	// lease.pdf. Attachment → message → thread, then merged like body hits.
-	const attachmentHits = db.list('attachment', () =>
-		searching && parsed.term
-			? { term: parsed.term, limit: 100 }
-			: { where: { message_id: { in: ['__none__'] } }, limit: 1 },
+	// One list per mailbox (personal + each team), merged into the single list the
+	// page shows. Searches run in every mailbox too.
+	const sources = mailboxes.all.map(
+		(mb) =>
+			new ThreadSource(mb, () => ({
+				view,
+				searching: searching && !!searchTerm,
+				parsed,
+				scope: searchScope,
+			}), mailboxes.me),
 	);
-	const attachmentMessageIds = $derived(
-		[...new Set((attachmentHits.items ?? []).map((a) => String(a.message_id)))].filter(Boolean),
-	);
-	const attachmentMessages = db.list('message', () =>
-		attachmentMessageIds.length
-			? { where: { id: { in: attachmentMessageIds } }, limit: 100 }
-			: { where: { id: { in: ['__none__'] } }, limit: 1 },
-	);
-	const bodyThreadIds = $derived.by(() => {
-		if (!(searching && searchTerm)) return [] as string[];
-		const from = parsed.from;
-		const ids = new Set<string>();
-		for (const m of (messageHits.items ?? []) as Message[]) {
-			// from: post-filters the hits precisely (the term search is fuzzy).
-			if (from && !(m.from_text ?? '').toLowerCase().includes(from)) continue;
-			if (m.thread_id) ids.add(String(m.thread_id));
-		}
-		if (!from) {
-			const scopeFolder =
-				parsed.folder ?? (searchScope === 'folder' ? folderOfView(view) : undefined);
-			for (const m of (attachmentMessages.items ?? []) as Message[]) {
-				if (scopeFolder && m.folder !== scopeFolder) continue;
-				if (m.thread_id) ids.add(String(m.thread_id));
-			}
-		}
-		return [...ids];
-	});
-	const bodyThreads = db.list('thread', () =>
-		bodyThreadIds.length
-			? { where: { id: { in: bodyThreadIds } }, limit: 200 }
-			: { where: { id: { in: ['__none__'] } }, limit: 1 },
-	);
-
-	// A handle stops a microtask after its last reader goes away, and until then its
-	// query effect still runs. Leaving the mail layout (e.g. for settings) would run it
-	// against this page's destroyed deriveds (Svelte's derived_inert warning), so stop
-	// the handles with the page.
 	onDestroy(() => {
-		for (const handle of [results, messageHits, attachmentHits, attachmentMessages, bodyThreads])
-			handle.destroy();
+		for (const source of sources) source.destroy();
 	});
+	/** The personal mailbox's list: its status drives the loading state. */
+	const results = sources[0].results;
+	const listLoading = $derived(sources.some((s) => s.loading));
 
 	// Apply the optimistic action overlay (hidden threads + flag patches), then
 	// the client-only yazi filter over the loaded docs.
 	const docs = $derived.by(() => {
-		let all = (results.items ?? []) as Thread[];
-		// Merge in body-search matches the thread index missed, newest first.
-		if (searching && searchTerm) {
-			const seen = new Set(all.map((t) => String(t.id)));
-			const extras = ((bodyThreads.items ?? []) as Thread[]).filter((t) => {
-				if (seen.has(String(t.id))) return false;
-				// Thread-level operators still apply to body matches.
-				if (parsed.starred && !t.starred) return false;
-				if (parsed.hasAttachment && !t.has_attachments) return false;
-				if (parsed.unread && !((t.unread_count ?? 0) > 0)) return false;
-				return true;
-			});
-			if (extras.length) {
-				all = [...all, ...extras].sort(
-					(a, b) => (b.last_message_at ?? 0) - (a.last_message_at ?? 0),
-				);
-			}
+		for (const source of sources) {
+			mailboxes.noteThreads(source.mailbox, source.threads.map((t) => String(t.id)));
 		}
+		const order = viewToQuery(searching && searchTerm && searchScope === 'all' ? 'search' : view)
+			.order?.[0];
+		let all = mergeThreads(sources, order);
 		all = all
 			.filter((t) => !actions.isRemoved(String(t.id)))
-			// Account scope filter (All / per-account).
-			.filter((t) => scope.includes(t.account_ids as string[] | undefined))
 			.map((t) => {
 				const patch = actions.patchFor(String(t.id));
 				return patch ? ({ ...t, ...patch } as Thread) : t;
+			})
+			// Scope filter (all mail / one account / one team / its Mine & Unassigned).
+			// After the overlay, so assigning a thread moves it out of Unassigned at once.
+			.filter((t) => {
+				const mb = mailboxes.forThread(String(t.id));
+				if (!scope.includes(t, mb.org_id)) return false;
+				// Outside the team's own views, a member sees the team mail they chose
+				// to ("Show in my inbox", Settings › Teams).
+				return scope.current.startsWith('org:') || mailboxes.inMyInbox(mb, t);
 			});
 		if (!filtering || !filterText.trim()) return all;
 		const q = filterText.toLowerCase();
@@ -204,11 +138,31 @@
 	let moving = $state(false);
 	let snoozing = $state(false);
 	const MOVE_FOLDERS = ['inbox', 'archive', 'spam', 'trash'] as const;
+	// A toast's Open (a mention, an assignment) names a conversation anywhere.
+	onMount(() => {
+		const onOpenThread = (e: Event) => {
+			const { org_id, thread_id } = (e as CustomEvent<{ org_id: string; thread_id: string }>).detail;
+			const mb = mailboxes.byOrg(org_id);
+			if (mb) mailboxes.noteThreads(mb, [thread_id]);
+			const i = docs.findIndex((d) => String(d.id) === thread_id);
+			if (i >= 0) cursor = i;
+			commit(thread_id);
+			focus.set('reading');
+		};
+		window.addEventListener('dm:open-thread', onOpenThread);
+		return () => window.removeEventListener('dm:open-thread', onOpenThread);
+	});
 	onMount(() => {
 		density = currentDensity();
 		// Deep-link: /mail/[view]?t=<thread_id> opens a thread (push notificationclick
 		// lands here). Selection lives in the query so list scroll never resets.
-		const t = new URLSearchParams(location.search).get('t');
+		const params = new URLSearchParams(location.search);
+		const t = params.get('t');
+		// A team thread's link names its mailbox (`mb`), since the list that would
+		// tell us may not have loaded yet. Not `org`: that would make the server
+		// render the whole page as the team.
+		const mb = mailboxes.byOrg(params.get('mb') ?? undefined);
+		if (t && mb) mailboxes.noteThreads(mb, [t]);
 		if (t) {
 			openId = t;
 			deepLinkPending = true;
@@ -218,6 +172,7 @@
 			// deep-link then lands on the list instead of re-opening the thread.
 			const url = new URL(location.href);
 			url.searchParams.delete('t');
+			url.searchParams.delete('mb');
 			history.replaceState(history.state, '', url);
 		}
 	});
@@ -230,8 +185,7 @@
 	$effect(() => {
 		if (!deepLinkPending || !docs.length) return;
 		const id = openId;
-		const settled =
-			results.status !== 'loading' && results.status !== 'refreshing' && db.synced;
+		const settled = !listLoading && db.synced;
 		untrack(() => {
 			const i = docs.findIndex((d) => String(d.id) === id);
 			if (i >= 0) {
@@ -492,7 +446,7 @@
 		const id = String(t.id);
 		clearCommit();
 		warmAround(cursor);
-		if (isWarm(id, resolvedScheme())) {
+		if (isWarm(id, resolvedScheme(), mailboxes.forThread(id).org)) {
 			openId = id;
 			return;
 		}
@@ -528,7 +482,7 @@
 		// While the search is (re)running, `docs` can still be the PREVIOUS
 		// folder's rows for a beat — committing one of those would preview the
 		// wrong thread, so wait until the new query settles.
-		if (results.status === 'loading' || results.status === 'refreshing' || !docs.length) return;
+		if (listLoading || !docs.length) return;
 		untrack(() => {
 			if (previewedView === v) return;
 			previewedView = v;
@@ -581,7 +535,8 @@
 		const scheme = resolvedScheme();
 		const next = async () => {
 			for (let id = todo.shift(); id !== undefined; id = todo.shift()) {
-				await warmThread(db, id, scheme);
+				const mb = mailboxes.forThread(id);
+				await warmThread(mb.db, id, scheme, mb.org);
 			}
 		};
 		void next();
@@ -761,8 +716,8 @@
 		// The identity rows come along so the draft resumes from the address it
 		// was written as (identity_email), not whichever identity is listed first.
 		const [full, identities] = await Promise.all([
-			m.draft_doc == null ? fullMessage(String(m.id)) : m,
-			loadIdentities(),
+			m.draft_doc == null ? fullMessage(String(m.id), String(t.id)) : m,
+			loadIdentities(String(t.id)),
 		]);
 		if (!full) {
 			toast('Could not load the draft — try again in a moment.');
@@ -824,8 +779,9 @@
 		// unsubscribe_task is indexed by sender_domain (message_id isn't searchable).
 		const domain = (m.from?.email ?? '').split('@')[1]?.toLowerCase();
 		if (!domain) return toast('No unsubscribe option for this sender.');
+		const mb = mailboxes.forThread(String(t.id));
 		try {
-			const res = await db
+			const res = await mb.db
 				.list('unsubscribe_task', {
 					where: { sender_domain: { eq: domain }, status: { eq: 'suggested' } },
 					limit: 1,
@@ -833,7 +789,7 @@
 				.load();
 			const task = res.items?.[0];
 			if (!task) return toast('No unsubscribe option for this sender.');
-			const r = await fetch(`/api/unsubscribe/${encodeURIComponent(String(task.id))}`, {
+			const r = await mb.fetch(`/api/unsubscribe/${encodeURIComponent(String(task.id))}`, {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
 				body: '{}',
@@ -935,7 +891,8 @@
 		try {
 			// The stored plain-text body (full, quoted chains included); the excerpt
 			// and snippet are progressively shorter fallbacks.
-			const res = await fetch(`/api/messages/${encodeURIComponent(String(m.id))}/body?format=text`);
+			const mb = mailboxes.forThread(String(t.id));
+			const res = await mb.fetch(`/api/messages/${encodeURIComponent(String(m.id))}/body?format=text`);
 			const text = res.ok ? (await res.text()).trim() : '';
 			return copyText(text || m.text_excerpt || m.preview || t.snippet || null, 'body text');
 		} catch {
@@ -959,8 +916,9 @@
 			mime_type?: string;
 		}
 		let atts: AttDoc[] = [];
+		const mb = mailboxes.forThread(String(t.id));
 		try {
-			const res = await db
+			const res = await mb.db
 				.list('attachment', { where: { message_id: { in: ids } }, limit: 100 } as never)
 				.load();
 			atts = (res.items ?? []) as unknown as AttDoc[];
@@ -972,7 +930,7 @@
 			return;
 		}
 		const urls = atts.map(
-			(a) => `${location.origin}/api/attachments/${encodeURIComponent(String(a.id))}`,
+			(a) => location.origin + withOrg(`/api/attachments/${encodeURIComponent(String(a.id))}`, mb.org),
 		);
 		// A single image goes onto the clipboard as an actual image (converted to
 		// PNG — the only raster type the async clipboard accepts); everything else
@@ -1018,16 +976,20 @@
 				void yankAttachment(t);
 				break;
 			case 'link':
-				void copyText(`${location.origin}/mail/${view}?t=${String(t.id)}`, 'conversation link');
+				{
+					const org = mailboxes.forThread(String(t.id)).org;
+					const mb = org ? `&mb=${encodeURIComponent(org)}` : '';
+					void copyText(`${location.origin}/mail/${view}?t=${String(t.id)}${mb}`, 'conversation link');
+				}
 				break;
 		}
 	}
 
 	// --- reply / reply-all / forward ---
 	/** The whole message row (every column, not the index projection). */
-	async function fullMessage(id: string): Promise<Message | null> {
+	async function fullMessage(id: string, thread_id: string): Promise<Message | null> {
 		try {
-			const e = db.entity('message', id);
+			const e = mailboxes.forThread(thread_id).db.entity('message', id);
 			await e.load();
 			return e.loaded ? (e.value as Message) : null;
 		} catch {
@@ -1036,8 +998,9 @@
 	}
 	async function latestMessage(threadId: string): Promise<Message | null> {
 		try {
-			const res = await db
-				.list('message', {
+			const res = await mailboxes
+				.forThread(threadId)
+				.db.list('message', {
 					where: { thread_id: { eq: threadId } },
 					order: [{ field: 'date', direction: 'DESC' }],
 					limit: 1,
@@ -1048,12 +1011,14 @@
 			return null;
 		}
 	}
-	/** Every identity as a FULL row — the client index only carries `email`, and
-	 *  reply-identity resolution also needs account_id / is_default. */
-	async function loadIdentities(): Promise<IdentityLike[]> {
+	/** Every identity of the thread's mailbox as a FULL row — the client index only
+	 *  carries `email`, and reply-identity resolution also needs account_id /
+	 *  is_default. A team thread is answered from the team's addresses. */
+	async function loadIdentities(thread_id: string): Promise<IdentityLike[]> {
 		try {
-			const res = (await db
-				.list('identity', { limit: 50, sparse: false } as never)
+			const res = (await mailboxes
+				.forThread(thread_id)
+				.db.list('identity', { limit: 50, sparse: false } as never)
 				.load()) as unknown as { hits?: Array<{ document?: Identity }> };
 			return (res.hits ?? []).flatMap(({ document: i }) =>
 				i?.email
@@ -1087,8 +1052,8 @@
 		// identities) before building the reply, or it opens addressed to no one,
 		// from the wrong identity, and unthreaded.
 		const [full, identities] = await Promise.all([
-			fullMessage(String(sparse.id)),
-			loadIdentities(),
+			fullMessage(String(sparse.id), String(t.id)),
+			loadIdentities(String(t.id)),
 		]);
 		const m = full ?? sparse;
 		// The DSL types message addresses as nullable ({name: string|null}); the pure
@@ -1145,6 +1110,40 @@
 			};
 		}
 		compose.open(init);
+	}
+
+	// --- team assignment ---
+	/** Assign team conversations (null unassigns); personal ones are skipped. */
+	function assignThreads(ts: Thread[], assignee_id: string | null) {
+		const team = ts.filter((t) => mailboxes.forThread(String(t.id)).kind === 'team');
+		if (!team.length) {
+			toast('Only team conversations can be assigned.');
+			return;
+		}
+		const mb = mailboxes.forThread(String(team[0].id));
+		const name =
+			assignee_id === mailboxes.me
+				? 'you'
+				: (mailboxes.members(mb).find((m) => m.id === assignee_id)?.name ?? 'them');
+		void actions.assign(team, assignee_id, assignee_id ? `Assigned to ${name}` : 'Unassigned');
+	}
+	/** `A`: take the conversation, or let it go if it's already yours. */
+	function toggleAssignMe() {
+		const ts = targets();
+		const mine = ts.length > 0 && ts.every((t) => t.assignee_id === mailboxes.me);
+		assignThreads(ts, mine ? null : mailboxes.me);
+	}
+	/** `C`: write a note on the open conversation (shared in a team, private otherwise). */
+	function focusNote() {
+		const field = readingEl?.querySelector<HTMLTextAreaElement>(
+			'.reader-slot:not(.staged) .note-field',
+		);
+		if (!field) {
+			toast('Open a conversation first.');
+			return;
+		}
+		focus.set('reading');
+		field.focus();
 	}
 
 	// Toggle direction is decided by the first target's current state.
@@ -1365,8 +1364,10 @@
 			{ keys: '!', description: 'Mark spam', group: 'Actions', context: 'list', handler: () => act('spam') },
 			{ keys: 'v', description: 'Move to…', group: 'Actions', context: 'list', handler: openMove },
 			{ keys: 'm', description: 'Move to…', group: 'Actions', context: 'list', handler: openMove },
-			{ keys: 'z', description: 'Snooze… (z z default, z 1–6 presets)', group: 'Actions', context: 'list', handler: openSnooze },
+			{ keys: 'z', description: 'Snooze… (z z default, z 1–7 presets, z 7 until they reply)', group: 'Actions', context: 'list', handler: openSnooze },
 			{ keys: 'e', description: 'Unsubscribe', group: 'Actions', context: 'list', handler: () => void unsubscribeCursor() },
+			{ keys: 'A', description: 'Assign to me / unassign (team)', group: 'Team', context: 'list', handler: toggleAssignMe },
+			{ keys: 'C', description: 'Add a note (shared in a team)', group: 'Actions', context: 'list', handler: focusNote },
 			{ keys: 'r', description: 'Reply', group: 'Actions', context: 'list', handler: () => reply('reply') },
 			{ keys: 'R', description: 'Reply all', group: 'Actions', context: 'list', handler: () => reply('reply_all') },
 			{ keys: 'w', description: 'Forward', group: 'Actions', context: 'list', handler: () => reply('forward') },
@@ -1514,6 +1515,10 @@
 			{density}
 			{view}
 			celebrate={clearedByAction}
+			assigneeOf={(t) => {
+				const mb = mailboxes.forThread(String(t.id));
+				return mb.kind === 'team' ? mailboxes.nameOf(mb, t.assignee_id) : undefined;
+			}}
 			leaving={actions.leaving}
 			loading={results.status === 'loading' || (docs.length === 0 && !db.synced)}
 			onOpen={(i) => {
@@ -1558,9 +1563,14 @@
 	{#each [0, 1] as const as i (i)}
 		{@const slotId = slots[i]}
 		{@const slotDoc = slotThread(slotId)}
+		{@const slotMailbox = mailboxes.forThread(slotId)}
 		<div class="reader-slot" class:staged={i !== shownSlot} aria-hidden={i !== shownSlot}>
+			<!-- A reader's queries are bound to the database it mounted with, so a slot
+			     moving between mailboxes (personal ↔ team) gets a fresh reader. -->
+			{#key slotMailbox.org_id}
 			<ReadingPane
-				{db}
+				db={slotMailbox.db}
+				org={slotMailbox.org}
 				threadId={slotId}
 				previewThread={slotDoc}
 				folder={(slotDoc?.folder as string | undefined) ?? null}
@@ -1580,7 +1590,9 @@
 					commit(null);
 					focus.set('list');
 				}}
-				onEditDraft={() => openThread && void openDraft(openThread)} />
+				onEditDraft={() => openThread && void openDraft(openThread)}
+				onAssign={slotMailbox.kind === 'team' && slotDoc ? (id) => assignThreads([slotDoc], id) : undefined} />
+			{/key}
 		</div>
 	{/each}
 </div>

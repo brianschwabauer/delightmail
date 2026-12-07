@@ -11,6 +11,8 @@
 	 */
 	interface Props {
 		messageId: string;
+		/** The team mailbox holding the message; undefined for the personal one. */
+		org?: string;
 		excerpt: string;
 		/** Whether the message has a stored HTML body (else render the excerpt). */
 		hasHtml?: boolean;
@@ -23,7 +25,7 @@
 		/** Called once the body has painted (frame sized, or the excerpt fallback). */
 		onReady?: () => void;
 	}
-	const { messageId, excerpt, hasHtml = false, onTier, onReady }: Props = $props();
+	const { messageId, org, excerpt, hasHtml = false, onTier, onReady }: Props = $props();
 
 	let bare = $state(false);
 	function readTier(doc: Document) {
@@ -52,7 +54,7 @@
 	// reloads the frame with the body rendered for the new scheme.
 	const scheme = $derived(liveScheme.current);
 
-	const url = $derived(bodyUrl(messageId, scheme));
+	const url = $derived(bodyUrl(messageId, scheme, org));
 	/**
 	 * Warmed bodies (list neighbours — see mail/warm-threads.ts) render straight
 	 * from memory via srcdoc: no request and no navigation, so the body paints

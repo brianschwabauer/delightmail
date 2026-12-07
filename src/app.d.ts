@@ -10,8 +10,14 @@ declare global {
 		}
 
 		interface Locals extends AuthLocals {
-			/** The current user's MailboxServer DO (lazy, undefined if no org). */
+			/** The MailboxServer DO this request acts on (lazy, undefined if no org). */
 			db: MailboxRpc | undefined;
+
+			/** The caller's permission bitfield in `org_id` (see #lib/teams.ts). */
+			org_permission: number;
+
+			/** Whether `org_id` is a team (shared) mailbox rather than the user's own. */
+			org_is_team: boolean;
 
 			/** The SyncEngine DO for a given account id. */
 			syncEngineFor: (account_id: string) => DurableObjectStub | undefined;

@@ -4,21 +4,23 @@
 	import { List, ListItem } from '@delightstack/components';
 	import Icon, { type IconName } from './Icon.svelte';
 	import type { AuthClient } from '@delightstack/auth/client';
-	import type { MailDatabaseClient } from '#lib/clients.ts';
 	import { useScope } from '#lib/mail/scope.svelte.ts';
 	import { useFocus } from '#lib/mail/focus.svelte.ts';
 	import { useKeyboard } from '#lib/keyboard/keyboard.svelte.ts';
 	import { accountColor, accountDetails } from '#lib/mail/account-color.ts';
+	import { useMailboxes } from '#lib/mail/mailboxes.svelte.ts';
+	import { canAdmin } from '#lib/teams.ts';
+	import { asSeenBy } from '#lib/mail/team-state.ts';
+	import type { Thread } from '#lib/schema.ts';
 
 	interface Props {
-		db: MailDatabaseClient;
 		view: string;
 		auth: AuthClient;
 		/** Called when the user picks anything in the rail — the mobile layout
 		 *  hosts the rail in a drawer and closes it on selection (no-op on desktop). */
 		onNavigate?: () => void;
 	}
-	const { db, view, auth, onNavigate }: Props = $props();
+	const { view, auth, onNavigate }: Props = $props();
 
 	const scope = useScope();
 	const focus = useFocus();
@@ -62,42 +64,86 @@
 		if (HIDDEN_BY_DEFAULT.has(view)) untrack(() => (showAll = true));
 	});
 
-	// Live account list drives the per-account scope switcher.
-	const accounts = db.list('account', { limit: 20 });
-	// Every address the user sends/receives as — thread rows use it to leave the
-	// user out of the participant label (a row should name the other people).
-	const identities = db.list('identity', { limit: 50 });
+	const mailboxes = useMailboxes();
 
-	// Unread inbox count (live). Kept cheap — a where-filtered search.
-	const inboxUnread = db.list('thread', {
-		where: { folder: { eq: 'inbox' } },
-		limit: 200,
-	});
+	// Live account lists drive the per-account scope switcher — every mailbox's,
+	// so team accounts sit beside the user's own.
+	const accountLists = mailboxes.all.map((mb) => ({
+		mb,
+		accounts: mb.db.list('account', { limit: 20 }),
+		// Every address the user sends/receives as — thread rows use it to leave the
+		// user out of the participant label (a row should name the other people).
+		identities: mb.db.list('identity', { limit: 50 }),
+		// Unread inbox count (live). Kept cheap — a where-filtered search.
+		inboxUnread: mb.db.list('thread', { where: { folder: { eq: 'inbox' } }, limit: 200 }),
+	}));
+
+	// In a team, unread is per member (see team-state.ts).
 	const unreadCount = $derived(
-		inboxUnread.items.reduce((n, t) => n + ((t.unread_count ?? 0) > 0 ? 1 : 0), 0),
+		accountLists.reduce(
+			(n, l) =>
+				n +
+				l.inboxUnread.items.filter(
+					(t) =>
+						mailboxes.inMyInbox(l.mb, t as Thread) &&
+						asSeenBy(t as Thread, l.mb.kind === 'team', mailboxes.me).unread_count > 0,
+				).length,
+			0,
+		),
 	);
 
-	// Feed the live account list into the scope switcher so Ctrl+1..9 maps to them.
+	/** Per team: how many inbox conversations are mine, and how many nobody has. */
+	const queueCounts = $derived(
+		Object.fromEntries(
+			accountLists
+				.filter((l) => l.mb.kind === 'team')
+				.map((l) => {
+					const inbox = l.inboxUnread.items as Thread[];
+					return [
+						l.mb.org_id,
+						{
+							mine: inbox.filter((t) => t.assignee_id === mailboxes.me).length,
+							unassigned: inbox.filter((t) => !t.assignee_id).length,
+						},
+					];
+				}),
+		) as Record<string, { mine: number; unassigned: number }>,
+	);
+
+	// Feed the live account lists into the scope switcher so Ctrl+1..9 maps to them.
 	$effect(() => {
-		const rows = accounts.items.map((a) => ({
-			id: String(a.id),
-			label: (a.display_name || a.email) as string,
-			kind: a.kind as string | undefined,
-			color: accountColor(String(a.id), a.color as string | undefined),
-		}));
+		const rows = accountLists.flatMap(({ mb, accounts }) => {
+			mailboxes.noteAccounts(mb, accounts.items.map((a) => String(a.id)));
+			return accounts.items.map((a) => ({
+				id: String(a.id),
+				label: (a.display_name || a.email) as string,
+				kind: a.kind as string | undefined,
+				color: accountColor(String(a.id), a.color as string | undefined),
+				org_id: mb.org_id,
+			}));
+		});
 		const details = accountDetails(rows);
 		scope.accounts = rows.map(({ kind: _kind, ...a }) => ({ ...a, detail: details.get(a.id) }));
+		const all_accounts = accountLists.flatMap((l) => l.accounts.items);
 		// A cf_domain account's `email` holds the bare domain (see schema), so every
 		// address at it is the user's; other kinds hold a single address.
-		scope.selfDomains = accounts.items
+		scope.selfDomains = all_accounts
 			.filter((a) => a.kind === 'cf_domain')
 			.map((a) => String(a.email ?? ''))
 			.filter(Boolean);
 		scope.selfEmails = [
-			...accounts.items.filter((a) => a.kind !== 'cf_domain').map((a) => String(a.email ?? '')),
-			...identities.items.map((i) => String(i.email ?? '')),
+			...all_accounts.filter((a) => a.kind !== 'cf_domain').map((a) => String(a.email ?? '')),
+			...accountLists.flatMap((l) => l.identities.items.map((i) => String(i.email ?? ''))),
 		].filter(Boolean);
 	});
+
+	/** The user's own accounts, then each team's under its name. */
+	const accountGroups = $derived(
+		mailboxes.all.map((mb) => ({
+			mb,
+			accounts: scope.accounts.filter((a) => a.org_id === mb.org_id),
+		})),
+	);
 
 	// --- keyboard folder navigation (yazi's leftmost / "parent" column) ---
 	// Arrowing through the rail opens each folder as it lands, so the highlighted
@@ -145,6 +191,34 @@
 	});
 </script>
 
+<!-- A team's queue views. The count is inbox conversations, so it shrinks as
+     the team archives. -->
+{#snippet teamRow(value: string, icon: IconName, label: string, count: number | undefined)}
+	<ListItem
+		active={scope.current === value}
+		onclick={() => {
+			scope.set(value);
+			onNavigate?.();
+		}}>
+		<span class="glyph"><Icon name={icon} size={17} /></span>
+		<span class="label">{label}</span>
+		{#if count}<span class="tally">{count}</span>{/if}
+	</ListItem>
+{/snippet}
+
+{#snippet accountRow(a: (typeof scope.accounts)[number])}
+	<ListItem
+		active={scope.current === a.id}
+		onclick={() => {
+			scope.set(a.id);
+			onNavigate?.();
+		}}>
+		<span class="dot" style:background={a.color}></span>
+		<span class="label">{a.label}</span>
+		{#if a.detail}<span class="detail">{a.detail}</span>{/if}
+	</ListItem>
+{/snippet}
+
 <nav
 	class="rail"
 	class:focused={focus.is('folders')}
@@ -190,19 +264,36 @@
 			<span class="dot all" aria-hidden="true"></span>
 			<span class="label">All accounts</span>
 		</ListItem>
-		{#each scope.accounts as a (a.id)}
-			<ListItem
-				active={scope.current === a.id}
-				onclick={() => {
-					scope.set(a.id);
-					onNavigate?.();
-				}}>
-				<span class="dot" style:background={a.color}></span>
-				<span class="label">{a.label}</span>
-				{#if a.detail}<span class="detail">{a.detail}</span>{/if}
-			</ListItem>
+		{#each accountGroups[0]?.accounts ?? [] as a (a.id)}
+			{@render accountRow(a)}
 		{/each}
 	</List>
+
+	{#each accountGroups.slice(1) as group (group.mb.org_id)}
+		<div class="section">{group.mb.name}</div>
+		{@const org = group.mb.org_id}
+		<List type="button" dense class="rail-list">
+			{#if group.accounts.length}
+				{@render teamRow(`org:${org}`, 'users', 'Everything', undefined)}
+				{@render teamRow(`org:${org}:mine`, 'user', 'Assigned to me', queueCounts[org]?.mine)}
+				{@render teamRow(`org:${org}:unassigned`, 'circle-dashed', 'Unassigned', queueCounts[org]?.unassigned)}
+			{/if}
+			{#if group.accounts.length > 1}
+				{#each group.accounts as a (a.id)}
+					{@render accountRow(a)}
+				{/each}
+			{/if}
+			{#if !group.accounts.length && canAdmin(group.mb.permission)}
+				<ListItem
+					href="/settings/teams/{encodeURIComponent(group.mb.org_id)}"
+					class="quiet"
+					onclick={() => onNavigate?.()}>
+					<span class="glyph"><Icon name="plus" size={17} /></span>
+					<span class="label">Connect an account</span>
+				</ListItem>
+			{/if}
+		</List>
+	{/each}
 
 	<div class="spacer"></div>
 	<List type="button" dense class="rail-list">
@@ -316,6 +407,11 @@
 		background: var(--color-bg-3);
 		padding: 0 6px;
 		border-radius: var(--radius-cap, 99px);
+	}
+	.tally {
+		font-variant-numeric: tabular-nums;
+		font-size: var(--font-size-00);
+		color: var(--color-text-disabled);
 	}
 	.count {
 		font-variant-numeric: tabular-nums;

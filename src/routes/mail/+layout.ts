@@ -8,9 +8,9 @@ export const load: LayoutLoad = async ({ parent, fetch, data }) => {
 
 	if (auth.signed_out) throw redirect(307, '/signin');
 
-	// The one org per user ("personal workspace") is provisioned server-side
-	// in hooks.server.ts, so `auth.org_id` is always set by the time we get here —
-	// which matters, because the local database below is namespaced by it.
+	// The personal mailbox's org is provisioned server-side in hooks.server.ts, so
+	// `auth.org_id` is always set by the time we get here — which matters, because
+	// the local database below is namespaced by it. Teams ride along in auth.orgs.
 	const clients = await createClients({ auth, fetch, dev });
 
 	// Forward the server load's answer explicitly: this universal load's return value

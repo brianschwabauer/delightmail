@@ -5,7 +5,12 @@
 	const { data } = $props();
 	const { auth } = $derived(data);
 
-	let email = $state('');
+	// Arriving from a team invitation: the address is the invited one, and signing
+	// in finishes on the invitation so joining is one more click.
+	// svelte-ignore state_referenced_locally
+	const invite = data.invite;
+	let email = $state(data.email ?? '');
+	const destination = invite ? `/invite/${encodeURIComponent(invite)}` : '/mail/inbox';
 	let code = $state('');
 	let stage = $state<'email' | 'code'>('email');
 	let error = $state(data.error ?? '');
@@ -30,7 +35,7 @@
 				return;
 			}
 			if (!res.ok) throw new Error(((await res.json()) as { message?: string }).message);
-			window.location.href = '/mail/inbox';
+			window.location.href = destination;
 		} catch (err) {
 			error = (err as Error).message || 'Dev sign-in failed.';
 		} finally {
@@ -45,7 +50,7 @@
 			if (ok) {
 				auth.signIn
 					.passkey({ autofill: true })
-					.then(() => (window.location.href = '/mail/inbox'))
+					.then(() => (window.location.href = destination))
 					.catch(() => {
 						/* user dismissed autofill — ignore */
 					});
@@ -64,7 +69,22 @@
 			// Covers first contact too: the server creates the account for an unknown
 			// address as a side effect of this request, without issuing a session. The
 			// link and code below are the only ways in — never sign the browser in here.
-			await auth.signIn.emailMagicLink({ email: addr });
+			if (invite) {
+				// The invitation lets an invited address in on a closed instance; the
+				// client helper only sends the email, so post it directly.
+				const res = await fetch('/api/auth/signin/email/magic', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({ email: addr, invitation_id: invite }),
+				});
+				if (!res.ok) {
+					throw new Error(
+						((await res.json().catch(() => ({}))) as { message?: string }).message || '',
+					);
+				}
+			} else {
+				await auth.signIn.emailMagicLink({ email: addr });
+			}
 			stage = 'code';
 			notice = `We emailed a sign-in link and code to ${addr}.`;
 		} catch (err) {
@@ -83,7 +103,7 @@
 		busy = true;
 		try {
 			await auth.signIn.emailCode({ email: email.trim(), code: code.trim() });
-			window.location.href = '/mail/inbox';
+			window.location.href = destination;
 		} catch (e) {
 			error = (e as { message?: string })?.message || 'That code did not work.';
 		} finally {
@@ -96,7 +116,7 @@
 		busy = true;
 		try {
 			await auth.signIn.passkey();
-			window.location.href = '/mail/inbox';
+			window.location.href = destination;
 		} catch (e) {
 			error = (e as { message?: string })?.message || 'Passkey sign-in failed.';
 		} finally {

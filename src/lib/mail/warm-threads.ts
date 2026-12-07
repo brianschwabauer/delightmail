@@ -41,11 +41,12 @@ export function warmBody(url: string): string | undefined {
 	return bodies.get(url);
 }
 
-/** Ready to render with no async work: messages and the expanded body are in memory. */
-export function isWarm(thread_id: string, scheme: 'light' | 'dark'): boolean {
+/** Ready to render with no async work: messages and the expanded body are in memory.
+ *  `org` names the thread's team mailbox (undefined for the personal one). */
+export function isWarm(thread_id: string, scheme: 'light' | 'dark', org?: string): boolean {
 	const messages = threads.get(thread_id);
 	const latest = messages?.at(-1);
-	return !!latest && bodies.has(bodyUrl(String(latest.id), scheme));
+	return !!latest && bodies.has(bodyUrl(String(latest.id), scheme, org));
 }
 
 /**
@@ -57,8 +58,9 @@ export function warmThread(
 	db: MailDatabaseClient,
 	thread_id: string,
 	scheme: 'light' | 'dark',
+	org?: string,
 ): Promise<void> {
-	if (isWarm(thread_id, scheme)) return Promise.resolve();
+	if (isWarm(thread_id, scheme, org)) return Promise.resolve();
 	const key = `${thread_id}:${scheme}`;
 	const pending = inflight.get(key);
 	if (pending) return pending;
@@ -78,7 +80,7 @@ export function warmThread(
 			}
 			const latest = messages.at(-1);
 			if (!latest) return;
-			const url = bodyUrl(String(latest.id), scheme);
+			const url = bodyUrl(String(latest.id), scheme, org);
 			if (bodies.has(url)) return;
 			// Usually a service-worker cache hit (the background downloader got
 			// there first); otherwise a normal fetch that also fills that cache.

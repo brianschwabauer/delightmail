@@ -141,7 +141,9 @@ async function clearPrivateCaches(): Promise<void> {
 // --- Web push ---
 sw.addEventListener('push', (event) => {
 	if (!event.data) return;
-	let payload: { title?: string; body?: string; thread_id?: string; badge?: number } = {};
+	// `mb`: the team mailbox the thread lives in (absent for the personal one).
+	let payload: { title?: string; body?: string; thread_id?: string; mb?: string; badge?: number } =
+		{};
 	try {
 		payload = event.data.json();
 	} catch {
@@ -153,7 +155,7 @@ sw.addEventListener('push', (event) => {
 				body: payload.body ?? '',
 				icon: '/icon.svg',
 				badge: '/icon.svg',
-				data: { thread_id: payload.thread_id },
+				data: { thread_id: payload.thread_id, mb: payload.mb },
 				tag: payload.thread_id ?? 'mail',
 			});
 			if (typeof payload.badge === 'number' && 'setAppBadge' in navigator) {
@@ -167,8 +169,10 @@ sw.addEventListener('push', (event) => {
 
 sw.addEventListener('notificationclick', (event) => {
 	event.notification.close();
-	const thread_id = (event.notification.data as { thread_id?: string })?.thread_id;
-	const target = thread_id ? `/mail/inbox?t=${thread_id}` : '/mail/inbox';
+	const { thread_id, mb } = (event.notification.data ?? {}) as { thread_id?: string; mb?: string };
+	const target = thread_id
+		? `/mail/inbox?t=${encodeURIComponent(thread_id)}${mb ? `&mb=${encodeURIComponent(mb)}` : ''}`
+		: '/mail/inbox';
 	event.waitUntil(
 		(async () => {
 			const all = await sw.clients.matchAll({ type: 'window', includeUncontrolled: true });
