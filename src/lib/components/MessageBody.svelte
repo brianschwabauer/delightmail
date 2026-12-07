@@ -47,6 +47,7 @@
 	import { scheme as liveScheme } from '#lib/theme.ts';
 	import { bodyUrl } from '#lib/mail/body-url.ts';
 	import { warmBody } from '#lib/mail/warm-threads.ts';
+	import { collapseQuotedText } from '#lib/mail/quote-collapse.ts';
 	// Reactive: a theme flip (including the OS switching while on 'system')
 	// reloads the frame with the body rendered for the new scheme.
 	const scheme = $derived(liveScheme.current);
@@ -171,6 +172,9 @@
 		doc.documentElement.style.overflowY = 'hidden';
 		readTier(doc);
 		forwardKeys(doc);
+		// Only once parsing is done: a quote that looks trailing mid-stream may
+		// still have the sender's words arriving after it. onLoad catches the rest.
+		if (doc.readyState !== 'loading') foldQuotes(doc);
 		measure(doc);
 		sized = true;
 		// Images/fonts loading after reveal grow the body — track it so the frame
@@ -203,7 +207,11 @@
 		let max = 0;
 		for (const el of body.querySelectorAll<HTMLElement>('*')) {
 			const r = el.getBoundingClientRect();
-			if (r.height > 0 && r.bottom > max) max = r.bottom;
+			if (r.height <= 0 || r.bottom <= max) continue;
+			// A closed <details> (the folded quote) keeps its content laid out
+			// under content-visibility:hidden, boxes and all — skip what isn't shown.
+			if (!el.checkVisibility()) continue;
+			max = r.bottom;
 		}
 		// Text directly in <body> with no elements at all.
 		if (max === 0) max = body.getBoundingClientRect().bottom;
@@ -227,6 +235,26 @@
 		}
 	}
 
+	/**
+	 * Fold the quoted history behind its "•••" toggle, and re-measure from
+	 * scratch whenever the fold changes the height (measure is otherwise
+	 * grow-only, so closing the quote would leave a gap).
+	 */
+	const folded = new WeakSet<Document>();
+	function foldQuotes(doc: Document) {
+		if (folded.has(doc)) return;
+		folded.add(doc);
+		if (collapseQuotedText(doc)) measured = false;
+		doc.addEventListener(
+			'toggle',
+			() => {
+				measured = false;
+				measure(doc);
+			},
+			true,
+		);
+	}
+
 	function onLoad() {
 		sized = true;
 		const doc = docOf(iframe);
@@ -247,6 +275,7 @@
 		// poll somehow never caught the document mid-stream.
 		readTier(doc);
 		forwardKeys(doc);
+		foldQuotes(doc);
 		measure(doc);
 		// Everything is in and the frame is sized — hand the scrollbar back so a
 		// body taller than the 4000px cap can scroll inside the frame.
