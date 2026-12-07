@@ -66,9 +66,17 @@ describe('nextWeekdayMorning', () => {
 });
 
 describe('snoozeChordOptions', () => {
-	it('always offers the fixed 1–6 keys', () => {
+	it('always offers the fixed 1–7 keys', () => {
 		for (const base of [TUE_MORNING, TUE_NIGHT, SATURDAY]) {
-			expect(snoozeChordOptions(base).map((o) => o.key)).toEqual(['1', '2', '3', '4', '5', '6']);
+			expect(snoozeChordOptions(base).map((o) => o.key)).toEqual([
+				'1',
+				'2',
+				'3',
+				'4',
+				'5',
+				'6',
+				'7',
+			]);
 		}
 	});
 	it('every option is strictly in the future', () => {

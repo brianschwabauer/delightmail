@@ -7,7 +7,16 @@ export interface SnoozeOption {
 	label: string;
 	/** Epoch-ms wake time. */
 	at: number;
+	/** What to show instead of the wake time (a preset that isn't about a time). */
+	wake_label?: string;
 }
+
+/**
+ * "Until they reply": the conversation wakes when new mail arrives in it (ingest
+ * wakes any snoozed thread on inbound mail), with a far-off backstop so nothing
+ * sleeps forever. Just inside the server's one-year limit.
+ */
+export const UNTIL_REPLY_MS = 365 * 24 * 60 * 60_000;
 
 const MORNING = 8;
 const EVENING = 18;
@@ -90,8 +99,7 @@ export function snoozeChordOptions(now: Date = new Date()): SnoozeOption[] {
 	// Later today: +3 hours; after ~21:00 that stops being "today", so it rolls
 	// to the next weekday morning like the default.
 	const later = new Date(now.getTime() + 3 * 60 * 60_000);
-	const later_at =
-		later.getDate() === now.getDate() ? later.getTime() : nextWeekdayMorning(now);
+	const later_at = later.getDate() === now.getDate() ? later.getTime() : nextWeekdayMorning(now);
 
 	const tomorrow = new Date(now);
 	tomorrow.setDate(tomorrow.getDate() + 1);
@@ -108,6 +116,12 @@ export function snoozeChordOptions(now: Date = new Date()): SnoozeOption[] {
 		{ key: '4', label: 'Next week', at: nextMonday(now) },
 		{ key: '5', label: 'Week after next', at: nextMonday(now, 1) },
 		{ key: '6', label: 'In a month', at: month.getTime() },
+		{
+			key: '7',
+			label: 'Until they reply',
+			at: now.getTime() + UNTIL_REPLY_MS,
+			wake_label: 'On reply',
+		},
 	];
 }
 

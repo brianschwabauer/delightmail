@@ -88,7 +88,7 @@
 				<button class="row" role="menuitem" onclick={() => onPick(o.at)}>
 					<kbd>{o.key}</kbd>
 					<span class="label">{o.label}</span>
-					<span class="wake">{fmtWake(o.at)}</span>
+					<span class="wake">{o.wake_label ?? fmtWake(o.at)}</span>
 				</button>
 			{/each}
 		</div>
