@@ -9,6 +9,8 @@ import {
 	docToText,
 	mergeSignatureDoc,
 	buildQuoteDoc,
+	splitQuoteDoc,
+	withQuoteDoc,
 } from './compose';
 
 const para = (t: string) => ({ type: 'paragraph', content: [{ type: 'text', text: t }] });
@@ -42,6 +44,51 @@ describe('buildQuoteDoc', () => {
 		expect(doc.content?.[1]?.type).toBe('blockquote');
 		expect(docToText(doc)).toContain('Ann');
 		expect(docToText(doc)).toContain('hi');
+	});
+});
+
+describe('splitQuoteDoc / withQuoteDoc', () => {
+	const quoted = () =>
+		buildQuoteDoc({ from: { name: 'Ann', email: 'a@x' }, date: 0, text: 'hi\nthere' });
+
+	it('folds a reply quote out of the doc and puts it back unchanged', () => {
+		const doc = quoted();
+		const { body, quote } = splitQuoteDoc(doc);
+		expect(body.content).toEqual([{ type: 'paragraph' }]);
+		expect(quote?.type).toBe('blockquote');
+		expect(withQuoteDoc(body, quote)).toEqual(doc);
+	});
+
+	it('keeps what was written above the quote, and drops empty lines after it', () => {
+		const doc = quoted();
+		doc.content = [para('Sounds good'), doc.content![1], { type: 'paragraph' }];
+		const { body, quote } = splitQuoteDoc(doc);
+		expect(body.content).toEqual([para('Sounds good')]);
+		expect(docToText(quote)).toContain('Ann wrote:');
+	});
+
+	it('leaves a blockquote that is not a reply quote in the editor', () => {
+		const doc = {
+			type: 'doc',
+			content: [para('Look:'), { type: 'blockquote', content: [para('a famous line')] }],
+		};
+		expect(splitQuoteDoc(doc).quote).toBeNull();
+		expect(splitQuoteDoc(doc).body).toEqual(doc);
+	});
+
+	it('leaves a quote with writing after it (an inline reply) alone', () => {
+		const doc = quoted();
+		doc.content = [doc.content![1], para('my answer')];
+		expect(splitQuoteDoc(doc).quote).toBeNull();
+	});
+
+	it('puts the signature above the quoted history', () => {
+		const doc = quoted();
+		doc.content = [para('Sounds good'), doc.content![1]];
+		const merged = mergeSignatureDoc(doc, { type: 'doc', content: [para('Brian')] });
+		const text = docToText(merged);
+		expect(text.indexOf('Brian')).toBeLessThan(text.indexOf('Ann wrote:'));
+		expect(merged.content?.at(-1)?.type).toBe('blockquote');
 	});
 });
 

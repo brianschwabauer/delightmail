@@ -28,7 +28,13 @@
 	import type { MailDatabaseClient } from "#lib/clients.ts";
 	import type { Address, Identity } from "#lib/schema.ts";
 	import { verifiedAvatarUrl } from "#lib/mail/avatar.svelte.ts";
-	import { mergeSignatureDoc, docToText } from "#lib/mail/compose.ts";
+	import { renderHTML } from "@delightstack/editor/render";
+	import {
+		mergeSignatureDoc,
+		docToText,
+		splitQuoteDoc,
+		withQuoteDoc,
+	} from "#lib/mail/compose.ts";
 	import { resolveComposeIdentity } from "#lib/mail/identity.ts";
 	import { DraftAutosaver } from "#lib/mail/draft-autosave.ts";
 
@@ -170,10 +176,20 @@
 		if (a.email && a.name) nameByEmail.set(a.email.toLowerCase(), a.name);
 	}
 
+	// A reply's quoted history stays folded out of the editor behind "•••" and
+	// rides along on every draft save and on send. A forward shows what it forwards.
+	const split =
+		init.bodyDoc && init.kind !== "forward"
+			? splitQuoteDoc(init.bodyDoc)
+			: { body: init.bodyDoc, quote: null };
+	const quote = split.quote;
+	const quoteHtml = quote ? renderHTML({ type: "doc", content: [quote] } as never) : "";
+	let quoteOpen = $state(false);
+
 	const editor = new EditorClass({
 		placeholder: "Write your message…",
 		blocks: defaultBlocks(),
-		content: (init.bodyDoc as never) ?? undefined,
+		content: (split.body as never) ?? undefined,
 	});
 
 	const fromIdentity = $derived(
@@ -240,7 +256,7 @@
 						to: toAddresses(to),
 						cc: showCc ? toAddresses(cc) : [],
 						subject,
-						doc: currentDoc(),
+						doc: withQuoteDoc(currentDoc(), quote),
 					}),
 				});
 				if (!res.ok) throw new Error("draft save failed");
@@ -680,7 +696,7 @@
 			// The signature comes from the full identity rows — don't send without it.
 			await identity_rows_ready;
 			// Merge the identity's signature into the doc at send (WYSIWYG-neutral).
-			const doc = mergeSignatureDoc(editor.doc, signatureDoc);
+			const doc = mergeSignatureDoc(withQuoteDoc(editor.doc, quote), signatureDoc);
 			const res = await fetch("/api/send", {
 				method: "POST",
 				headers: { "content-type": "application/json" },
@@ -732,7 +748,7 @@
 					cc: ccList,
 					bcc: bccList,
 					subject,
-					bodyDoc: $state.snapshot(editor.doc),
+					bodyDoc: withQuoteDoc($state.snapshot(editor.doc), quote),
 					identity_id: String(fromIdentity.id),
 					in_reply_to: init.in_reply_to,
 					references: init.references,
@@ -1032,6 +1048,19 @@
 						<pre>{signaturePreview}</pre>
 					</div>
 				{/if}
+				{#if quote}
+					<button
+						class="quote-toggle"
+						onclick={() => (quoteOpen = !quoteOpen)}
+						aria-expanded={quoteOpen}
+						aria-label={quoteOpen ? "Hide quoted text" : "Show quoted text"}
+						title={quoteOpen ? "Hide quoted text" : "Show quoted text"}
+						>•••</button
+					>
+					<Expand show={quoteOpen}>
+						<div class="quoted">{@html quoteHtml}</div>
+					</Expand>
+				{/if}
 			</div>
 
 			{#if attachments.length}
@@ -1323,6 +1352,48 @@
 		margin: 0;
 		white-space: pre-wrap;
 		font: inherit;
+	}
+	.quote-toggle {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		margin-top: var(--space-3);
+		inline-size: 32px;
+		block-size: 18px;
+		padding: 0;
+		border: none;
+		border-radius: 999px;
+		font: 700 11px/1 var(--font-sans, system-ui);
+		letter-spacing: 1px;
+		color: var(--color-text-disabled);
+		background: oklch(from currentColor l c h / 0.14);
+		cursor: pointer;
+		transition:
+			color 0.15s,
+			background-color 0.15s;
+		&:hover,
+		&[aria-expanded="true"] {
+			color: var(--color-text);
+			background: oklch(from currentColor l c h / 0.12);
+		}
+		&:focus-visible {
+			outline: 2px solid var(--color-primary, currentColor);
+			outline-offset: 2px;
+		}
+	}
+	.quoted {
+		padding-top: var(--space-3);
+		color: var(--color-text-disabled);
+		line-height: 1.6;
+		& :global(blockquote) {
+			margin: 0;
+			padding-left: var(--space-3);
+			border-left: 2px solid oklch(from currentColor l c h / 0.35);
+		}
+		& :global(p) {
+			margin: 0;
+			min-block-size: 1lh;
+		}
 	}
 	.attachments {
 		display: flex;

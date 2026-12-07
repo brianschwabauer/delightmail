@@ -165,14 +165,56 @@ export function docToText(node: unknown): string {
 
 /**
  * Append an identity's signature (below a `--` marker) to the compose doc at send
- * time, leaving what the user wrote untouched. Null signature is a no-op.
+ * time, leaving what the user wrote untouched. It goes above the quoted history
+ * when there is one, where a reply's signature belongs. Null signature is a no-op.
  */
 export function mergeSignatureDoc(editorDoc: unknown, signatureDoc: unknown): ProseNode {
 	const base = asDoc(editorDoc);
 	if (!signatureDoc) return base;
 	const sig = asDoc(signatureDoc);
 	const marker: ProseNode = { type: 'paragraph', content: [{ type: 'text', text: '-- ' }] };
-	return { type: 'doc', content: [...(base.content ?? []), marker, ...(sig.content ?? [])] };
+	const { body, quote } = splitQuoteDoc(base);
+	return {
+		type: 'doc',
+		content: [...(body.content ?? []), marker, ...(sig.content ?? []), ...(quote ? [quote] : [])],
+	};
+}
+
+/** The attribution line buildQuoteDoc opens a quote with. */
+const QUOTE_ATTRIBUTION = /^On .+ wrote:$/;
+
+/** A blockquote that opens with "On …, … wrote:" — the quoted history of a reply. */
+export function isQuoteBlock(node: ProseNode | undefined): boolean {
+	if (node?.type !== 'blockquote') return false;
+	const first = node.content?.[0];
+	return first?.type === 'paragraph' && QUOTE_ATTRIBUTION.test(docToText(first).trim());
+}
+
+function isEmptyParagraph(node: ProseNode): boolean {
+	return node.type === 'paragraph' && !docToText(node).trim();
+}
+
+/**
+ * Split a reply's quoted history (a trailing quote block) off the doc, so the
+ * composer can keep it folded out of the editor. Empty paragraphs after the
+ * quote go with it. `body` always has at least one paragraph to type into.
+ */
+export function splitQuoteDoc(doc: unknown): { body: ProseNode; quote: ProseNode | null } {
+	const base = asDoc(doc);
+	const content = [...(base.content ?? [])];
+	let end = content.length;
+	while (end > 0 && isEmptyParagraph(content[end - 1])) end--;
+	if (end === 0 || !isQuoteBlock(content[end - 1])) return { body: base, quote: null };
+	const quote = content[end - 1];
+	const rest = content.slice(0, end - 1);
+	return { body: { type: 'doc', content: rest.length ? rest : [{ type: 'paragraph' }] }, quote };
+}
+
+/** Put a folded quote back at the end of the doc (for drafts and sending). */
+export function withQuoteDoc(doc: unknown, quote: ProseNode | null): ProseNode {
+	const base = asDoc(doc);
+	if (!quote) return base;
+	return { type: 'doc', content: [...(base.content ?? []), quote] };
 }
 
 /**
