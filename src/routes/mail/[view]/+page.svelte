@@ -761,7 +761,15 @@
 	// job returns it to the inbox at the chosen time. The menu is a which-key
 	// overlay: z z snoozes the default, z 1..6 pick presets — fast chords
 	// resolve before the panel ever paints.
-	function openSnooze() {
+	/** The Snooze button, when that's what opened it: the menu hangs off it. */
+	let snoozeAnchor = $state<HTMLElement | undefined>();
+	function openSnooze(anchor?: HTMLElement) {
+		// The button toggles its popover.
+		if (snoozing && anchor) {
+			snoozing = false;
+			return;
+		}
+		snoozeAnchor = anchor;
 		if (targets().length) snoozing = true;
 	}
 	async function snoozeUntil(at: number) {
@@ -1377,7 +1385,7 @@
 			{ keys: '!', description: 'Mark spam', group: 'Actions', context: 'list', handler: () => act('spam') },
 			{ keys: 'v', description: 'Move to…', group: 'Actions', context: 'list', handler: openMove },
 			{ keys: 'm', description: 'Move to…', group: 'Actions', context: 'list', handler: openMove },
-			{ keys: 'z', description: 'Snooze… (z z default, z 1–7 presets, z 7 until they reply)', group: 'Actions', context: 'list', handler: openSnooze },
+			{ keys: 'z', description: 'Snooze… (z z default, z 1–7 presets, z 7 until they reply)', group: 'Actions', context: 'list', handler: () => openSnooze() },
 			{ keys: 'e', description: 'Unsubscribe', group: 'Actions', context: 'list', handler: () => void unsubscribeCursor() },
 			{ keys: 'A', description: 'Assign to me / unassign (team)', group: 'Team', context: 'list', handler: toggleAssignMe },
 			{ keys: 'C', description: 'Add a note (shared in a team)', group: 'Actions', context: 'list', handler: focusNote },
@@ -1517,6 +1525,7 @@
 	{#if snoozing}
 		<SnoozeChordMenu
 			count={targets().length}
+			anchor={snoozeAnchor}
 			onPick={(at) => void snoozeUntil(at)}
 			onClose={() => (snoozing = false)} />
 	{/if}

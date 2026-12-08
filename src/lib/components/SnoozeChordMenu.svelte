@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { Popover } from '@delightstack/components';
 	import Icon from './Icon.svelte';
 	import {
 		snoozeChordOptions,
@@ -13,8 +14,17 @@
 		count: number;
 		onPick: (at: number) => void;
 		onClose: () => void;
+		/** The button it was opened from: the menu hangs off it as a popover.
+		 *  Without one (the z chord) it opens centered. */
+		anchor?: HTMLElement;
 	}
-	const { count, onPick, onClose }: Props = $props();
+	const { count, onPick, onClose, anchor }: Props = $props();
+
+	// As a popover, a click outside closes it (the popover clears `opened`).
+	let opened = $state(true);
+	$effect(() => {
+		if (!opened) onClose();
+	});
 
 	// Options are computed once per open — the menu is short-lived, so the wake
 	// times can't drift meaningfully while it's up.
@@ -23,9 +33,10 @@
 
 	// Which-key behavior: the chord works immediately, but the panel only paints
 	// after a beat — a fast "z z" or "z 2" never flashes a menu. No animation:
-	// past the delay it appears fully formed.
+	// past the delay it appears fully formed. A click shows it at once.
 	const SHOW_DELAY_MS = 150;
-	let visible = $state(false);
+	// svelte-ignore state_referenced_locally
+	let visible = $state(!!anchor);
 
 	function handleKey(e: KeyboardEvent) {
 		if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -35,7 +46,7 @@
 			onClose();
 			return;
 		}
-		if (e.key === 'z') {
+		if (e.key === 'z' || e.key === 'Enter') {
 			e.preventDefault();
 			e.stopImmediatePropagation();
 			onPick(default_at);
@@ -64,12 +75,32 @@
 	});
 </script>
 
-{#if visible}
+{#if anchor}
+	<Popover
+		ref_element={anchor}
+		bind:opened
+		placement="bottom-start"
+		arrow={false}
+		close_on_escape_key={false}
+		disable_initial_focus
+		radius="var(--radius-lg, 12px)"
+		class="menu-pop">
+		{@render panel()}
+	</Popover>
+{:else if visible}
 	<!-- svelte-ignore a11y_click_events_have_key_events -->
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<div class="backdrop" onclick={onClose}>
+		{@render panel()}
+	</div>
+{/if}
+
+{#snippet panel()}
+		<!-- svelte-ignore a11y_click_events_have_key_events -->
+		<!-- svelte-ignore a11y_no_static_element_interactions -->
 		<div
 			class="panel"
+			class:anchored={!!anchor}
 			role="menu"
 			tabindex="-1"
 			aria-label="Snooze until"
@@ -92,8 +123,7 @@
 				</button>
 			{/each}
 		</div>
-	</div>
-{/if}
+{/snippet}
 
 <style>
 	/* Deliberately transition-free: the chord menu appears fully formed (past the
@@ -121,6 +151,16 @@
 			corner-shape: squircle;
 			border-radius: calc(var(--radius) * 2);
 		}
+	}
+	/* As a popover the popover is the surface (same radius, so the rows stay
+	   concentric with it); the panel only lays out what's inside. */
+	.panel.anchored {
+		border: none;
+		background: none;
+		box-shadow: none;
+	}
+	:global(.popover.menu-pop > .content) {
+		padding: 0;
 	}
 	header {
 		display: flex;

@@ -58,8 +58,9 @@
 		/** Reply/forward; `message_id` answers that message instead of the latest. */
 		onReply?: (kind: 'reply' | 'reply_all' | 'forward', message_id?: string) => void;
 		onAct?: (action: ThreadActionName, opts?: { folder?: string }) => void;
-		/** Open the page's snooze chord menu for this thread. */
-		onSnooze?: () => void;
+		/** Open the page's snooze chord menu for this thread (hung off `anchor`,
+		 *  the button that asked, when there is one). */
+		onSnooze?: (anchor?: HTMLElement) => void;
 		/** Open the page's "Move to…" picker for this thread. */
 		onMove?: () => void;
 		/** Mobile: the reader is a full-screen push — this closes it (back arrow). */
@@ -1313,7 +1314,13 @@
 							{/if}
 							{#if onSnooze}
 								<Hint label="Snooze" keys={['z']}>
-									<Button size="00" dense pill translucent class="neutral" onclick={onSnooze}>
+									<Button
+										size="00"
+										dense
+										pill
+										translucent
+										class="neutral"
+										onclick={(e: MouseEvent) => onSnooze(e.currentTarget as HTMLElement)}>
 										<Icon name="clock" size={15} /><span class="pill-label">Snooze</span>
 									</Button>
 								</Hint>
