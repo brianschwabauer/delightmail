@@ -25,7 +25,14 @@ import {
 import { handleOrgConsolidate } from './orgs';
 import { handleAssign } from './teams';
 import { handleDraftReply, handleThreadActions } from './thread-actions';
-import { handleSend, handleUndoSend, handleSaveDraft, handleDeleteDraft, handleClaimDrafts } from './send';
+import {
+	handleSend,
+	handleUndoSend,
+	handleRescheduleSend,
+	handleSaveDraft,
+	handleDeleteDraft,
+	handleClaimDrafts,
+} from './send';
 import {
 	handleTriageTest,
 	handleTriageUsage,
@@ -166,6 +173,9 @@ async function route(event: RequestEvent): Promise<Response> {
 	}
 	if (parts[1] === 'send' && parts[3] === 'undo' && method === 'POST') {
 		return handleUndoSend(event, decodeURIComponent(parts[2]));
+	}
+	if (parts[1] === 'send' && parts[3] === 'reschedule' && method === 'POST') {
+		return handleRescheduleSend(event, decodeURIComponent(parts[2]));
 	}
 
 	// --- drafts (autosave) ---

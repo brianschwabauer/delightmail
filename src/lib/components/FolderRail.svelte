@@ -46,6 +46,7 @@
 		{ id: 'filtered', label: 'AI Filtered', icon: 'sparkles' },
 		{ id: 'starred', label: 'Starred', icon: 'star' },
 		{ id: 'snoozed', label: 'Snoozed', icon: 'clock' },
+		{ id: 'scheduled', label: 'Scheduled', icon: 'send' },
 		{ id: 'archive', label: 'Archive', icon: 'archive' },
 		{ id: 'sent', label: 'Sent', icon: 'send' },
 		{ id: 'drafts', label: 'Drafts', icon: 'pencil' },
@@ -58,7 +59,10 @@
 	const HIDDEN_BY_DEFAULT = new Set(['sent', 'drafts', 'spam', 'trash']);
 	let showAll = $state(HIDDEN_BY_DEFAULT.has(view));
 	const FOLDERS = $derived(
-		showAll ? ALL_FOLDERS : ALL_FOLDERS.filter((f) => !HIDDEN_BY_DEFAULT.has(f.id)),
+		(showAll ? ALL_FOLDERS : ALL_FOLDERS.filter((f) => !HIDDEN_BY_DEFAULT.has(f.id))).filter(
+			// Scheduled is there while something is waiting to go out.
+			(f) => f.id !== 'scheduled' || view === 'scheduled' || anyScheduled,
+		),
 	);
 	$effect(() => {
 		if (HIDDEN_BY_DEFAULT.has(view)) untrack(() => (showAll = true));
@@ -76,7 +80,9 @@
 		identities: mb.db.list('identity', { limit: 50 }),
 		// Unread inbox count (live). Kept cheap — a where-filtered search.
 		inboxUnread: mb.db.list('thread', { where: { folder: { eq: 'inbox' } }, limit: 200 }),
+		scheduled: mb.db.list('thread', { where: { scheduled_at: { gt: 0 } }, limit: 1 }),
 	}));
+	const anyScheduled = $derived(accountLists.some((l) => l.scheduled.items.length > 0));
 
 	// In a team, unread is per member (see team-state.ts).
 	const unreadCount = $derived(

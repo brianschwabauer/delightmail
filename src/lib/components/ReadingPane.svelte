@@ -23,7 +23,15 @@
 	import MessageBody from './MessageBody.svelte';
 	import { orgHeaders, withOrg } from '#lib/mail/org-url.ts';
 	import type { ComposeInit } from './Compose.svelte';
-	import { isDismissed, recalledDraft, settled } from '#lib/mail/draft-memory.svelte.ts';
+	import {
+		isDismissed,
+		noteSettling,
+		recalledDraft,
+		rememberDraft,
+		settled,
+	} from '#lib/mail/draft-memory.svelte.ts';
+	import { fmtSendTime } from '#lib/mail/schedule-send.ts';
+	import type { UndoneSend } from '#lib/mailbox-rpc.ts';
 
 	const scope = useScope();
 
@@ -998,6 +1006,79 @@
 		}
 	}
 
+	// --- scheduled sends: a message waiting in the outbox for its time ---
+	let schedBusy = $state<string | null>(null);
+	/** Take it back to edit: it turns into your draft here, attachments and all. */
+	function editScheduled(m: Message) {
+		// The row turns into a draft (over the websocket) before this request
+		// answers with what to reopen it with: the reader waits for that.
+		noteSettling(String(m.thread_id), takeBackScheduled(m));
+	}
+	async function takeBackScheduled(m: Message) {
+		const id = String(m.id);
+		const tid = String(m.thread_id);
+		schedBusy = id;
+		try {
+			const res = await fetch(`/api/send/${encodeURIComponent(id)}/undo`, {
+				method: 'POST',
+				headers: orgHeaders(org),
+			});
+			const body = (await res.json().catch(() => ({}))) as { ok?: boolean; reopen?: UndoneSend };
+			if (!res.ok || !body.ok || !body.reopen) {
+				toast('It already went out.');
+				return;
+			}
+			const r = body.reopen;
+			let bodyDoc: unknown;
+			try {
+				bodyDoc = r.draft_doc ? JSON.parse(r.draft_doc) : undefined;
+			} catch {
+				bodyDoc = undefined;
+			}
+			// The reader opens the new draft from its row, which keeps neither Bcc
+			// nor attachments; this copy carries them (see draft-memory).
+			const standalone = docs.every((x) => String(x.id) === id);
+			rememberDraft(id, {
+				kind: standalone ? undefined : r.in_reply_to ? 'reply' : 'forward',
+				to: r.to,
+				cc: r.cc,
+				bcc: r.bcc,
+				subject: r.subject,
+				bodyDoc,
+				identity_email: r.identity_email,
+				in_reply_to: r.in_reply_to,
+				references: r.references,
+				thread_id: standalone ? undefined : tid,
+				draft_id: id,
+				draft_org: mailboxes.forThread(tid).org_id,
+				attachments: r.attachments,
+			});
+			dockMode = 'reply';
+			focusPending = true;
+		} catch {
+			toast('Couldn’t reach the outbox.');
+		} finally {
+			schedBusy = null;
+		}
+	}
+	async function sendScheduledNow(m: Message) {
+		const id = String(m.id);
+		schedBusy = id;
+		try {
+			const res = await fetch(`/api/send/${encodeURIComponent(id)}/reschedule`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', ...orgHeaders(org) },
+				body: JSON.stringify({ send_at: Date.now() }),
+			});
+			const body = (await res.json().catch(() => ({}))) as { ok?: boolean };
+			toast(res.ok && body.ok ? 'Sending now.' : 'It already went out.');
+		} catch {
+			toast('Couldn’t reach the outbox.');
+		} finally {
+			schedBusy = null;
+		}
+	}
+
 	// A message search hit only carries INDEXED fields, so `from`/`to` (objects) are
 	// absent on anything not just written locally — `from_text` is indexed for
 	// exactly this reason. Prefer the structured address, fall back to parsing it.
@@ -1501,7 +1582,13 @@
 						<span class="snippet">{m.preview ?? ''}</span>
 					</Expand>
 				</span>
-				<span class="date" title={fmt(m.date)}>{fmtShort(m.date)}</span>
+				{#if m.folder === 'scheduled'}
+					<span class="date sched-date" title="Sends {fmt(m.date)}">
+						<Icon name="clock" size={13} />{fmtShort(m.date)}
+					</span>
+				{:else}
+					<span class="date" title={fmt(m.date)}>{fmtShort(m.date)}</span>
+				{/if}
 			</button>
 			{#if onReply}
 				<div class="msg-actions">
@@ -1528,6 +1615,21 @@
 				</div>
 			{/if}
 		</div>
+		{#if m.folder === 'scheduled'}
+			<div class="sched-bar">
+				<Icon name="clock" size={15} />
+				<span class="sched-when">Sends {fmtSendTime(m.date)}</span>
+				<Button
+					size="0"
+					transparent
+					disabled={schedBusy === String(m.id)}
+					onclick={() => editScheduled(m)}>Edit</Button>
+				<Button
+					size="0"
+					disabled={schedBusy === String(m.id)}
+					onclick={() => sendScheduledNow(m)}>Send now</Button>
+			</div>
+		{/if}
 		<Expand show={open}>
 			<!-- Mounted on first open and kept after, so closing animates instead
 			     of the body vanishing. A never-opened message loads no frame. -->
@@ -2281,6 +2383,39 @@
 	   themselves just need to clip to one row. */
 	.meta :global(.expand) {
 		min-width: 0;
+	}
+	.date.sched-date {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		color: var(--color-primary);
+	}
+	/* A scheduled send: when it goes, and the two things to do about it. */
+	.sched-bar {
+		--_radius: var(--radius-md, 8px);
+		--_pad: var(--space-1);
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		margin-top: var(--space-3);
+		padding: var(--_pad) var(--_pad) var(--_pad) var(--space-3);
+		border-radius: var(--_radius);
+		background: oklch(from var(--color-primary) l c h / 0.08);
+		color: var(--color-text);
+		font-size: var(--font-size-0);
+		@supports (corner-shape: squircle) {
+			corner-shape: squircle;
+			border-radius: calc(var(--_radius) * 2);
+		}
+		& > :global(svg) {
+			flex-shrink: 0;
+			color: var(--color-primary);
+		}
+	}
+	.sched-when {
+		flex: 1;
+		min-width: 0;
+		font-variant-numeric: tabular-nums;
 	}
 	.msg-body {
 		/* Padding, not margins: Expand clips its content, so the space (and the

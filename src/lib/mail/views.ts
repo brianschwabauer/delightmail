@@ -40,6 +40,14 @@ export function viewToQuery(
 				order: [{ field: 'snoozed_until', direction: 'ASC' }],
 				limit: 100,
 			};
+		case 'scheduled':
+			// Every conversation with a send waiting — a new message (its own
+			// thread) or a reply (its thread stays where it is). Soonest first.
+			return {
+				where: { scheduled_at: { gt: 0 }, ...account },
+				order: [{ field: 'scheduled_at', direction: 'ASC' }],
+				limit: 100,
+			};
 		case 'sent':
 			return { ...base, where: { ...folderIs('sent'), ...account } };
 		case 'drafts':
@@ -92,6 +100,7 @@ export function viewTitle(view: string): string {
 		pitches: 'Pitches',
 		starred: 'Starred',
 		snoozed: 'Snoozed',
+		scheduled: 'Scheduled',
 		sent: 'Sent',
 		drafts: 'Drafts',
 		archive: 'Archive',

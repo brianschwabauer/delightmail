@@ -10,8 +10,8 @@
 import { DatabaseServer } from '@delightstack/database/worker';
 import type { DatabaseBroadcast } from '@delightstack/database';
 import type { WebsocketServer } from '@delightstack/websocket/worker';
-import { tables, type Thread, type Message, type Settings } from '../../src/lib/schema';
-import type { TeamActor } from '../../src/lib/mailbox-rpc';
+import { tables, type Thread, type Message, type Settings, type Address } from '../../src/lib/schema';
+import type { TeamActor, UndoneSend } from '../../src/lib/mailbox-rpc';
 import { claudeText, DRAFT_MODEL } from './claude';
 import { pushRecipients, teamMailTargets } from './team-push';
 import { ingestBatch, maintainContacts, type NormalizedMessage } from './ingest';
@@ -1035,7 +1035,8 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 	#recountThread(thread_id: string): void {
 		const rows = this.exec(
 			`SELECT COUNT(*) AS n,
-			        SUM(CASE WHEN COALESCE(is_draft, 0) = 1 THEN 1 ELSE 0 END) AS drafts,
+			        SUM(CASE WHEN COALESCE(is_draft, 0) = 1 OR send_status = 'scheduled'
+			                 THEN 1 ELSE 0 END) AS drafts,
 			        SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread,
 			        MAX(is_starred) AS starred
 			 FROM message WHERE thread_id = ?`,
@@ -1052,13 +1053,15 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 		}
 		const newest = this.exec(
 			`SELECT folder FROM message
-			 WHERE thread_id = ? AND folder NOT IN ('sent', 'drafts') AND COALESCE(is_draft, 0) = 0
+			 WHERE thread_id = ? AND folder NOT IN ('sent', 'drafts', 'scheduled')
+			   AND COALESCE(is_draft, 0) = 0
 			 ORDER BY date DESC LIMIT 1`,
 			thread_id,
 		) as Array<{ folder: string }>;
 		try {
 			const update: Record<string, unknown> = {
-				// An unsent reply draft sits in the thread but isn't mail yet.
+				// An unsent reply draft (or a scheduled one) sits in the thread but
+				// isn't mail yet.
 				message_count: n - (rows[0]?.drafts ?? 0),
 				unread_count: rows[0]?.unread ?? 0,
 				starred: !!rows[0]?.starred,
@@ -1093,12 +1096,19 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 			thread_id?: string;
 			draft_doc?: string;
 			attachments?: Array<{ r2_key: string; filename: string; mime_type: string; size?: number }>;
+			/** Epoch ms to send at. Unset (or inside the undo window) sends now. */
+			send_at?: number;
 		},
 		identity_id: string,
 		member?: TeamActor,
 	): Promise<{ message_id: string }> {
 		const settings = await this.ensureSettings();
 		const undo = (settings.undo_send_seconds ?? 10) * 1000;
+		// A scheduled message waits in the outbox until its time. Until then it
+		// isn't mail: it sits in its conversation as `scheduled` without moving the
+		// conversation, and a new message gets a thread of its own in Scheduled.
+		const send_at =
+			payload.send_at && payload.send_at > Date.now() + undo ? payload.send_at : undefined;
 		// Rate-limit outbound. Over budget → push the send later rather
 		// than dropping it (the outbox row still persists), protecting sender
 		// reputation from a compromised session without losing the user's mail.
@@ -1141,12 +1151,13 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 				participants: payload.to,
 				participant_text: payload.to.map((a) => a.email).join(', '),
 				account_ids: [identity.account_id],
-				message_count: 1,
-				folder: 'sent',
+				message_count: send_at ? 0 : 1,
+				folder: send_at ? 'scheduled' : 'sent',
 				last_message_at: now,
+				...(send_at ? { scheduled_at: send_at } : {}),
 			} as never) as Thread;
 			thread_id = String(thread.id);
-		} else {
+		} else if (!send_at) {
 			// Replying into an existing thread must update the thread row too —
 			// otherwise the thread keeps its old list position (sorted by
 			// last_message_at), a stale snippet, and an undercounted
@@ -1185,13 +1196,15 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 			text_excerpt: excerpt,
 			preview: toPreview(excerpt),
 			body_keys: { html: `${prefix}/body.html`, text: `${prefix}/body.txt` },
-			date: now,
+			// A scheduled message is dated when it will go out (the reader shows it
+			// last, at that time); the flush re-dates it to the moment it leaves.
+			date: send_at ?? now,
 			is_read: true,
 			is_outbound: true,
-			folder: 'sent',
+			folder: send_at ? 'scheduled' : 'sent',
 			draft_doc: payload.draft_doc,
 			attachment_count: payload.attachments?.length ?? 0,
-			send_status: 'queued',
+			send_status: send_at ? 'scheduled' : 'queued',
 			...(member ? { sent_by: { id: member.id, name: member.name } } : {}),
 		} as never) as Message;
 
@@ -1219,14 +1232,94 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 			} as NormalizedMessage,
 		);
 
-		this.create('outbox', {
+		const not_before = (send_at ?? now + undo) + extraDelay;
+		this.create('outbox', { message_id: msg.id, identity_id, not_before } as never);
+		if (send_at) this.#refreshScheduledAt(thread_id);
+		await this.scheduleJob('outbox', {}, not_before - now + 500);
+		this.broadcastMail({
+			event: 'send:status',
 			message_id: msg.id,
-			identity_id,
-			not_before: now + undo + extraDelay,
-		} as never);
-		await this.scheduleJob('outbox', {}, undo + extraDelay + 500);
-		this.broadcastMail({ event: 'send:status', message_id: msg.id, status: 'queued' });
+			status: send_at ? 'scheduled' : 'queued',
+		});
 		return { message_id: String(msg.id) };
+	}
+
+	/** Keep `thread.scheduled_at` on the earliest scheduled send left in it (0 = none). */
+	#refreshScheduledAt(thread_id: string): void {
+		const rows = this.exec(
+			`SELECT MIN(date) AS at FROM message
+			 WHERE thread_id = ? AND send_status = 'scheduled' AND COALESCE(is_draft, 0) = 0`,
+			thread_id,
+		) as Array<{ at: number | null }>;
+		const at = rows[0]?.at ?? 0;
+		try {
+			const t = this.get('thread', thread_id) as Thread;
+			if (((t.scheduled_at as number | null | undefined) ?? 0) !== at) {
+				this.update('thread', thread_id, { scheduled_at: at } as never);
+			}
+		} catch {
+			/* thread gone */
+		}
+	}
+
+	/**
+	 * A scheduled message's time has come: it becomes sent mail. Dated now, and
+	 * its conversation moves up with it, the same as a send made right now. A
+	 * new message's own thread leaves Scheduled for Sent.
+	 */
+	#releaseScheduled(msg: Message): void {
+		const now = Date.now();
+		const thread_id = String(msg.thread_id);
+		// 'sending' here, not after: the count and scheduled_at below must already
+		// see it as gone from the schedule.
+		this.update('message', String(msg.id), {
+			folder: 'sent',
+			date: now,
+			send_status: 'sending',
+		} as never);
+		try {
+			const t = this.get('thread', thread_id) as Thread;
+			const count = this.exec(
+				`SELECT COUNT(*) AS n FROM message
+				 WHERE thread_id = ? AND COALESCE(is_draft, 0) = 0
+				   AND COALESCE(send_status, '') != 'scheduled'`,
+				thread_id,
+			) as Array<{ n: number }>;
+			this.update('thread', thread_id, {
+				snippet: (msg.preview ?? '').slice(0, 120),
+				last_message_at: now,
+				message_count: count[0]?.n ?? 1,
+				...(t.folder === 'scheduled' ? { folder: 'sent' } : {}),
+			} as never);
+		} catch {
+			/* thread deleted while it waited — the message still sends */
+		}
+		this.#refreshScheduledAt(thread_id);
+	}
+
+	/**
+	 * Move a scheduled send to another time, or (`send_at` now or earlier) send it
+	 * right away. Only while it is still waiting.
+	 */
+	async rescheduleSend(message_id: string, send_at: number): Promise<{ ok: boolean }> {
+		const rows = this.exec(
+			`SELECT id FROM outbox WHERE message_id = ? LIMIT 1`,
+			message_id,
+		) as Array<{ id: string }>;
+		let msg: Message;
+		try {
+			msg = this.get('message', message_id) as Message;
+		} catch {
+			return { ok: false };
+		}
+		if (!rows.length || msg.send_status !== 'scheduled') return { ok: false };
+		const now = Date.now();
+		const at = Math.max(now, send_at);
+		this.update('outbox', rows[0].id, { not_before: at } as never);
+		this.update('message', message_id, { date: at } as never);
+		this.#refreshScheduledAt(String(msg.thread_id));
+		await this.scheduleJob('outbox', {}, at - now + (at === now ? 0 : 500));
+		return { ok: true };
 	}
 
 	/** Whether members' devices are registered here — i.e. this is a team mailbox with push on. */
@@ -1421,7 +1514,8 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 				continue;
 			}
 			const identity = this.get('identity', row.identity_id) as { account_id: string };
-			this.update('message', row.message_id, { send_status: 'sending' } as never);
+			if (msg.send_status === 'scheduled') this.#releaseScheduled(msg);
+			else this.update('message', row.message_id, { send_status: 'sending' } as never);
 			this.broadcastMail({ event: 'send:status', message_id: row.message_id, status: 'sending' });
 
 			const attachments = this.exec(
@@ -1469,6 +1563,9 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 				console.error('[MailboxServer] outbox handoff failed:', err);
 			}
 		}
+		// Scheduled sends can come due many at once (Monday 8:00): a full batch
+		// means more may be waiting.
+		if (rows.length === 20) await this.scheduleJob('outbox', {}, 1000);
 	}
 
 	/**
@@ -1717,7 +1814,16 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 		});
 	}
 
-	async undoSend(message_id: string, author?: TeamActor): Promise<{ ok: boolean }> {
+	/**
+	 * Take a send back: a queued one inside its undo window, or a scheduled one
+	 * any time before it goes out. The message becomes a draft again; the reply
+	 * says what to reopen the composer with (bcc and attachments included, which
+	 * a draft row doesn't keep).
+	 */
+	async undoSend(
+		message_id: string,
+		author?: TeamActor,
+	): Promise<{ ok: boolean; reopen?: UndoneSend }> {
 		const rows = this.exec(
 			`SELECT id, not_before FROM outbox WHERE message_id = ? LIMIT 1`,
 			message_id,
@@ -1728,20 +1834,56 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 		// to the SyncEngine, the mail may already be on the wire — reverting the row
 		// then would show "unsent" while it actually goes out (send-after-undo race).
 		const msg = this.get('message', message_id) as Message;
-		if (rows[0].not_before <= Date.now() || msg.send_status !== 'queued') {
+		const scheduled = msg.send_status === 'scheduled';
+		if (!scheduled && (rows[0].not_before <= Date.now() || msg.send_status !== 'queued')) {
 			return { ok: false };
 		}
 		this.delete('outbox', rows[0].id);
+		const attachments = this.exec(
+			`SELECT filename, mime_type, size_bytes, r2_key FROM attachment WHERE message_id = ?`,
+			message_id,
+		) as Array<{ filename: string; mime_type: string; size_bytes: number; r2_key: string }>;
+		const reopen: UndoneSend = {
+			to: (msg.to as Address[] | undefined) ?? [],
+			cc: (msg.cc as Address[] | undefined) ?? [],
+			bcc: (msg.bcc as Address[] | undefined) ?? [],
+			subject: (msg.subject as string | undefined) ?? '',
+			draft_doc: (msg.draft_doc as string | undefined) ?? '',
+			identity_email: (msg.identity_email as string | undefined) ?? undefined,
+			in_reply_to: (msg.in_reply_to as string | undefined) ?? undefined,
+			references: (msg.references as string[] | undefined) ?? [],
+			attachments: attachments
+				.filter((a) => a.r2_key)
+				.map((a) => ({
+					filename: a.filename,
+					mime_type: a.mime_type,
+					size: a.size_bytes,
+					r2_key: a.r2_key,
+				})),
+		};
 		try {
 			this.update('message', message_id, {
 				folder: 'drafts',
 				is_draft: true,
 				send_status: undefined,
+				...(scheduled ? { date: Date.now() } : {}),
 			} as never);
+			const thread_id = String(msg.thread_id);
+			if (scheduled) {
+				// It never counted as mail or moved the conversation: only a new
+				// message's own thread changes, from Scheduled to Drafts.
+				const t = this.get('thread', thread_id) as Thread;
+				if (t.folder === 'scheduled') {
+					this.update('thread', thread_id, { folder: 'drafts' } as never);
+				}
+				this.#refreshScheduledAt(thread_id);
+				this.#addDraftBy(thread_id, author);
+				this.broadcastMail({ event: 'send:status', message_id, status: 'canceled' });
+				return { ok: true, reopen };
+			}
 			// Back to a draft: it stops counting as mail and shows as yours again.
 			// Sending moved the thread up and showed this text as its snippet; put
 			// both back to the newest real message.
-			const thread_id = String(msg.thread_id);
 			const t = this.get('thread', thread_id) as Thread;
 			const prev = this.exec(
 				`SELECT preview, date FROM message
@@ -1760,7 +1902,7 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 			/* ignore */
 		}
 		this.broadcastMail({ event: 'send:status', message_id, status: 'canceled' });
-		return { ok: true };
+		return { ok: true, reopen };
 	}
 
 	/**

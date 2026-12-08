@@ -26,6 +26,8 @@
 	import type { InputOption } from "@delightstack/components";
 	import { ripple } from "@delightstack/utilities";
 	import Icon from "./Icon.svelte";
+	import ScheduleSendMenu from "./ScheduleSendMenu.svelte";
+	import { fmtSendTime } from "#lib/mail/schedule-send.ts";
 	import type { MailDatabaseClient } from "#lib/clients.ts";
 	import type { Address, Identity } from "#lib/schema.ts";
 	import { verifiedAvatarUrl } from "#lib/mail/avatar.svelte.ts";
@@ -230,6 +232,10 @@
 	let bcc = $state<string[]>(initChips(init.bcc));
 	let subject = $state(init.subject ?? "");
 	let sending = $state(false);
+	/** The schedule-send menu is open (Ctrl+Shift+Enter, or the clock by Send). */
+	let scheduling = $state(false);
+	/** The clock button, when that's what opened it: the menu hangs off it. */
+	let scheduleAnchor = $state<HTMLElement | undefined>();
 	let attachments = $state<Attachment[]>(
 		(init.attachments ?? []).map((a) => ({ ...a, id: crypto.randomUUID(), uploading: false })),
 	);
@@ -1007,8 +1013,11 @@
 				: `${(n / 1024 / 1024).toFixed(1)} MB`;
 	}
 
-	async function send(): Promise<void> {
-		if (newSinceOpen && !sendAnyway) {
+	/** Send now, or with `send_at` hold it in the outbox until then. */
+	async function send(send_at?: number): Promise<void> {
+		scheduling = false;
+		// Picking a time is deliberate enough to stand in for "Send anyway".
+		if (newSinceOpen && !sendAnyway && !send_at) {
 			sendAnyway = true;
 			return;
 		}
@@ -1060,6 +1069,7 @@
 					// What an undone send reopens with: the doc as written, so the
 					// signature isn't merged in a second time.
 					draft_doc: withQuoteDoc($state.snapshot(editor.doc), quote),
+					send_at,
 					attachments: attachments
 						.filter((a) => a.r2_key)
 						.map((a) => ({
@@ -1116,15 +1126,17 @@
 						.map(({ filename, size, mime_type, r2_key }) => ({ filename, size, mime_type, r2_key })),
 				};
 				armUndoSend(undoSeconds, () => void undoSend(mb, message_id, reopen));
-				toast("Sent.", {
-					duration: undoSeconds * 1000,
+				// A scheduled send can be taken back until it goes; the toast's Undo
+				// is just the quickest way to do it.
+				toast(send_at ? `Scheduled for ${fmtSendTime(send_at)}.` : "Sent.", {
+					duration: Math.max(undoSeconds, send_at ? 6 : 0) * 1000,
 					action: {
 						label: "Undo",
 						onclick: () => takeUndoSend()?.(),
 					},
 				});
 			} else {
-				toast("Sent.");
+				toast(send_at ? `Scheduled for ${fmtSendTime(send_at)}.` : "Sent.");
 			}
 			onClose();
 		} catch (e) {
@@ -1132,6 +1144,23 @@
 		} finally {
 			sending = false;
 		}
+	}
+
+	function openSchedule(anchor?: HTMLElement): void {
+		// The clock toggles its popover.
+		if (scheduling && anchor) {
+			scheduling = false;
+			return;
+		}
+		scheduleAnchor = anchor;
+		// The same checks Send makes, so a time isn't picked for a message that
+		// can't go: send() says what's missing.
+		for (const f of ["to", "cc", "bcc"] as Field[]) commitTypedAddress(f);
+		if (!canSend) {
+			if (!sending) void send();
+			return;
+		}
+		scheduling = true;
 	}
 
 	async function undoWindowSeconds(): Promise<number> {
@@ -1178,7 +1207,9 @@
 		if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
 			e.preventDefault();
 			e.stopPropagation();
-			void send();
+			// Ctrl+Shift+Enter: choose when instead.
+			if (e.shiftKey) openSchedule();
+			else void send();
 			return;
 		}
 		// Enter in a recipient field: a complete typed address wins over the
@@ -1466,11 +1497,28 @@
 		size="0"
 		disabled={!canSend}
 		loading={sending}
-		onclick={send}
+		onclick={() => send()}
 		tooltip="Send (Ctrl+Enter)"
 	>
 		{sending ? "Sending…" : newSinceOpen && sendAnyway ? "Send anyway" : "Send"}
 	</Button>
+	<Button
+		icon
+		transparent
+		disabled={!canSend}
+		onclick={(e: MouseEvent) => openSchedule(e.currentTarget as HTMLElement)}
+		tooltip="Schedule send (Ctrl+Shift+Enter)"
+		aria-label="Schedule send"
+	>
+		<Icon name="clock" size={18} />
+	</Button>
+	{#if scheduling}
+		<ScheduleSendMenu
+			anchor={scheduleAnchor}
+			placement={inline ? "top-start" : "bottom-end"}
+			onPick={(at) => void send(at)}
+			onClose={() => (scheduling = false)} />
+	{/if}
 {/snippet}
 
 <!-- The composer itself: header rows, the body, attachments, and (inline) its

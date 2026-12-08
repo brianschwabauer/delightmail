@@ -24,6 +24,7 @@ export type Folder =
 	| 'sent'
 	| 'drafts'
 	| 'snoozed'
+	| 'scheduled'
 	| 'quarantine'
 	| 'notifications'
 	| 'pitches';

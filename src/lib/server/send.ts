@@ -29,7 +29,12 @@ interface SendBody {
 	/** The doc as written, without the signature merged in: what an undone
 	 *  send reopens with, so the signature isn't added a second time. */
 	draft_doc?: unknown;
+	/** Epoch ms to send at (schedule send). */
+	send_at?: number;
 }
+
+/** A scheduled send goes out within a year, like a snooze wakes. */
+const MAX_SCHEDULE_MS = 366 * 24 * 60 * 60_000;
 
 /** POST /api/send */
 export async function handleSend(event: RequestEvent): Promise<Response> {
@@ -52,6 +57,17 @@ export async function handleSend(event: RequestEvent): Promise<Response> {
 	const attachments = (body.attachments ?? []).filter((a) => a.r2_key && a.filename);
 	const foreign = attachments.find((a) => !a.r2_key.startsWith(`${org_id}/`));
 	if (foreign) return DelightError.badRequest('Invalid attachment').toResponse();
+
+	let send_at: number | undefined;
+	if (body.send_at != null) {
+		send_at = Math.round(Number(body.send_at));
+		if (!Number.isFinite(send_at) || send_at <= Date.now()) {
+			return DelightError.badRequest('Pick a time in the future.').toResponse();
+		}
+		if (send_at > Date.now() + MAX_SCHEDULE_MS) {
+			return DelightError.badRequest('Schedule it within a year.').toResponse();
+		}
+	}
 
 	let html = '';
 	let text = '';
@@ -78,6 +94,7 @@ export async function handleSend(event: RequestEvent): Promise<Response> {
 			thread_id: body.thread_id,
 			draft_doc: JSON.stringify(body.draft_doc ?? body.doc ?? {}),
 			attachments: attachments.slice(0, 30),
+			send_at,
 		} as never,
 		body.identity_id,
 		teamMember(event),
@@ -91,6 +108,22 @@ export async function handleUndoSend(event: RequestEvent, messageId: string): Pr
 	if (!db) return DelightError.badRequest('No mailbox').toResponse();
 	const result = await db.undoSend(messageId, noteAuthor(event));
 	return Response.json(result);
+}
+
+/** POST /api/send/:id/reschedule { send_at } — a past or present time sends it now. */
+export async function handleRescheduleSend(
+	event: RequestEvent,
+	messageId: string,
+): Promise<Response> {
+	const db = event.locals.db;
+	if (!db) return DelightError.badRequest('No mailbox').toResponse();
+	const body = (await event.request.json().catch(() => null)) as { send_at?: unknown } | null;
+	const send_at = Math.round(Number(body?.send_at));
+	if (!Number.isFinite(send_at)) return DelightError.badRequest('Missing send time').toResponse();
+	if (send_at > Date.now() + MAX_SCHEDULE_MS) {
+		return DelightError.badRequest('Schedule it within a year.').toResponse();
+	}
+	return Response.json(await db.rescheduleSend(messageId, send_at));
 }
 
 /** POST /api/drafts — autosave a compose draft. */

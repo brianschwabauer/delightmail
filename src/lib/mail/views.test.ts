@@ -27,6 +27,12 @@ describe('viewToQuery', () => {
 		}
 	});
 
+	it('lists conversations with a send waiting, soonest first', () => {
+		const q = viewToQuery('scheduled');
+		expect(q.where).toEqual({ scheduled_at: { gt: 0 } });
+		expect(q.order).toEqual([{ field: 'scheduled_at', direction: 'ASC' }]);
+	});
+
 	it('lists the signed-in member’s drafts wherever they live', () => {
 		expect(viewToQuery('drafts', { me: 'u1' }).where).toEqual({ draft_by: 'u1' });
 	});

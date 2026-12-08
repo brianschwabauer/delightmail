@@ -2,6 +2,7 @@
 	import { Avatar, Checkbox } from '@delightstack/components';
 	import { ripple } from '@delightstack/utilities';
 	import Icon from './Icon.svelte';
+	import { fmtWake } from '#lib/mail/snooze.ts';
 	import { verifiedAvatarUrl } from '#lib/mail/avatar.svelte.ts';
 	import { threadSenderLabel, threadParticipants } from '#lib/mail/participants.ts';
 	import { useScope } from '#lib/mail/scope.svelte.ts';
@@ -69,6 +70,7 @@
 		pitches: { title: 'Nobody selling', sub: 'Cold outreach lands here, not in your inbox.' },
 		starred: { title: 'No stars', sub: 'Press s on anything worth keeping close.' },
 		snoozed: { title: 'Nothing sleeping', sub: 'b snoozes a thread until it matters.' },
+		scheduled: { title: 'Nothing waiting to go', sub: 'Ctrl+Shift+Enter picks when a message sends.' },
 		sent: { title: 'Nothing sent yet', sub: 'c starts a message.' },
 		drafts: { title: 'Nothing half-written', sub: 'Drafts autosave as you type.' },
 		archive: { title: 'The archive is empty', sub: 'e files things away, out of sight.' },
@@ -305,6 +307,11 @@
 							{#if t.unread_count > 0}<span class="udot" aria-hidden="true"></span>{/if}
 							<span class="from">{sender(t)}</span>
 							{#if hasDraft?.(t) && t.folder !== 'drafts'}<span class="draft">Draft</span>{/if}
+							{#if (t.scheduled_at ?? 0) > 0}
+								<span class="scheduled" title="Scheduled to send">
+									<Icon name="clock" size={11} />{fmtWake(t.scheduled_at ?? 0)}
+								</span>
+							{/if}
 							{#if t.has_attachments}<span class="clip" aria-hidden="true"><Icon name="paperclip" size={12} /></span>{/if}
 							{#if t.starred}<span class="star" aria-hidden="true"><Icon name="star" size={12} fill /></span>{/if}
 							<span class="time">{fmtTime(t.last_message_at)}</span>
@@ -592,6 +599,16 @@
 		color: var(--color-error, oklch(0.6 0.2 25));
 		font-size: 0.72rem;
 		font-weight: var(--font-weight-semibold, 600);
+	}
+	.scheduled {
+		display: inline-flex;
+		flex-shrink: 0;
+		align-items: center;
+		gap: 3px;
+		color: var(--color-primary);
+		font-size: 0.72rem;
+		font-weight: var(--font-weight-semibold, 600);
+		font-variant-numeric: tabular-nums;
 	}
 	.time {
 		margin-left: auto;

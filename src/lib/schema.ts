@@ -38,6 +38,9 @@ const FOLDERS = [
 	{ value: 'sent', label: 'Sent' },
 	{ value: 'drafts', label: 'Drafts' },
 	{ value: 'snoozed', label: 'Snoozed' },
+	// A message waiting for its scheduled send time, and a new conversation that
+	// is nothing but one. A scheduled reply leaves its conversation where it is.
+	{ value: 'scheduled', label: 'Scheduled' },
 	{ value: 'quarantine', label: 'AI Filtered' },
 	{ value: 'notifications', label: 'Notifications' },
 	{ value: 'pitches', label: 'Pitches' },
@@ -151,6 +154,9 @@ export const threadTable = Database.table('thread', (s) => ({
 	category: s.enum(CATEGORIES).searchable().optional(),
 	last_message_at: s.number().sortable().default(0),
 	snoozed_until: s.number().sortable().optional(),
+	// When the earliest scheduled send in this conversation goes out (epoch ms);
+	// 0 or unset = nothing scheduled. Drives the Scheduled view and the list tag.
+	scheduled_at: s.number().sortable().optional(),
 	gmail_thread_ids: s
 		.array(s.object({ account_id: s.string(), thread_id: s.string() }))
 		.optional(),
@@ -250,6 +256,8 @@ export const messageTable = Database.table('message', (s) => ({
 	send_status: s
 		.enum([
 			{ value: 'queued', label: 'Queued' },
+			// Held in the outbox until a time the sender picked; `date` is that time.
+			{ value: 'scheduled', label: 'Scheduled' },
 			{ value: 'sending', label: 'Sending' },
 			{ value: 'sent', label: 'Sent' },
 			{ value: 'failed', label: 'Failed' },

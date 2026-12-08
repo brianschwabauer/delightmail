@@ -32,6 +32,7 @@ const FOLDER_VALUES = new Set([
 	'spam',
 	'trash',
 	'snoozed',
+	'scheduled',
 ]);
 
 export function parseSearchInput(input: string): ParsedSearch {

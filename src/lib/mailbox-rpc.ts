@@ -37,6 +37,20 @@ export interface ThreadAction {
 	snooze_until?: number;
 }
 
+/** A send taken back: what to reopen the composer with. */
+export interface UndoneSend {
+	to: Address[];
+	cc: Address[];
+	bcc: Address[];
+	subject: string;
+	/** The editor doc as written (JSON), without the signature. */
+	draft_doc: string;
+	identity_email?: string;
+	in_reply_to?: string;
+	references: string[];
+	attachments: Array<{ filename: string; mime_type: string; size: number; r2_key: string }>;
+}
+
 /**
  * The team member behind a request (session user). Passed to the mailbox when it
  * acts on a team's shared mail, so it can record who did what and keep each
@@ -130,8 +144,10 @@ export interface MailboxRpc {
 		identity_id: string,
 		member?: TeamActor,
 	): Promise<{ message_id: string }>;
-	/** Cancel a queued send within the undo window. */
-	undoSend(message_id: string, author?: TeamActor): Promise<{ ok: boolean }>;
+	/** Cancel a queued send within the undo window, or a scheduled one before it goes. */
+	undoSend(message_id: string, author?: TeamActor): Promise<{ ok: boolean; reopen?: UndoneSend }>;
+	/** Move a scheduled send to `send_at` (now or earlier sends it right away). */
+	rescheduleSend(message_id: string, send_at: number): Promise<{ ok: boolean }>;
 	/** Create or update an autosaved draft. A reply draft (`thread_id`) is saved
 	 *  into the conversation it answers; anything else gets a thread of its own. */
 	saveDraft(input: {

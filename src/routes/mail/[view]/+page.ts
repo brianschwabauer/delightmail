@@ -8,6 +8,7 @@ const VIEWS = new Set([
 	'pitches',
 	'starred',
 	'snoozed',
+	'scheduled',
 	'sent',
 	'drafts',
 	'archive',

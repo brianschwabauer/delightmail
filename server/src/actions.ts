@@ -69,15 +69,20 @@ export function applyThreadActionLocal(db: DbLike, req: ThreadActionRequest): st
 		});
 
 		const rows = db.exec(
-			`SELECT id, COALESCE(is_draft, 0) AS is_draft FROM message WHERE thread_id = ?`,
+			`SELECT id, COALESCE(is_draft, 0) AS is_draft, send_status FROM message WHERE thread_id = ?`,
 			thread_id,
-		) as Array<{ id: string; is_draft: number }>;
+		) as Array<{ id: string; is_draft: number; send_status: string | null }>;
 		const message_ids = rows.map((r) => r.id);
-		// Unsent drafts are local only: no provider copy to move, and folder/flag
-		// changes mean nothing to them. Trashing (or spamming) a conversation
-		// discards them; a conversation that was nothing but a draft goes entirely.
-		const draft_ids = rows.filter((r) => r.is_draft).map((r) => r.id);
-		const mail_ids = rows.filter((r) => !r.is_draft).map((r) => r.id);
+		// Unsent drafts and scheduled sends are local only: no provider copy to
+		// move, and folder/flag changes mean nothing to them. Trashing (or
+		// spamming) a conversation discards them (a scheduled send's outbox row
+		// finds its message gone and drops); a conversation that was nothing but
+		// those goes entirely.
+		const unsent = (r: { is_draft: number; send_status: string | null }) =>
+			!!r.is_draft || r.send_status === 'scheduled';
+		const draft_ids = rows.filter(unsent).map((r) => r.id);
+		const mail_ids = rows.filter((r) => !unsent(r)).map((r) => r.id);
+		const had_scheduled = rows.some((r) => !r.is_draft && r.send_status === 'scheduled');
 		const discards = patch.folder === 'trash' || patch.folder === 'spam';
 		if (discards && draft_ids.length && !mail_ids.length) patch.hard_delete = true;
 
@@ -105,6 +110,7 @@ export function applyThreadActionLocal(db: DbLike, req: ThreadActionRequest): st
 			if (discards && draft_ids.length) {
 				for (const id of draft_ids) ops.push({ delete: { type: 'message', id } });
 				threadUpdate.draft_by = [];
+				if (had_scheduled) threadUpdate.scheduled_at = 0;
 			}
 			if (Object.keys(threadUpdate).length) {
 				ops.push({ update: { type: 'thread', id: thread_id, data: threadUpdate } });
