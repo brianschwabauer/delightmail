@@ -103,10 +103,10 @@
 		}
 	}
 
-	function statusLabel(a: { status?: string | number; status_detail?: string | null }): string {
+	function statusLabel(a: { status?: string | number }): string {
 		if (a.status === 'backfilling') return 'Backfilling…';
 		if (a.status === 'live') return 'Live';
-		if (a.status === 'error') return a.status_detail || 'Error';
+		if (a.status === 'error') return 'Error';
 		if (a.status === 'connecting') return 'Connecting…';
 		if (a.status === 'paused') return 'Paused';
 		return String(a.status ?? '');
@@ -173,6 +173,9 @@
 					<span class="email">
 						<strong>{a.display_name || a.email}</strong>
 						<small>{a.kind}</small>
+						{#if a.status === 'error' && a.status_detail}
+							<small class="err-detail" title={a.status_detail}>{a.status_detail}</small>
+						{/if}
 					</span>
 					<span class="status" class:err={a.status === 'error'}>{statusLabel(a)}</span>
 					<span class="acct-actions">
@@ -265,6 +268,7 @@
 	}
 	.acct-row {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: var(--space-3);
 	}
@@ -295,15 +299,30 @@
 		border-radius: 50%;
 		flex-shrink: 0;
 	}
+	/* Narrow rows wrap the buttons below rather than squeeze the name away. */
 	.email {
-		flex: 1;
+		flex: 1 1 10rem;
+		min-width: 0;
 		display: flex;
 		flex-direction: column;
+	}
+	.email strong {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 	.email small {
 		color: var(--color-text-disabled);
 	}
+	/* A long sync error is cut short; the whole text is in its tooltip. */
+	.email .err-detail {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		color: var(--color-error, #c0392b);
+	}
 	.status {
+		white-space: nowrap;
 		font-size: var(--font-size-00, 0.72rem);
 		color: var(--color-text-disabled);
 	}
