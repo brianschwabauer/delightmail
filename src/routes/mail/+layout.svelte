@@ -20,6 +20,7 @@
 	import type { ThreadEvent } from '#lib/schema.ts';
 	import { shareSubscription } from '#lib/push-client.ts';
 	import { takeUndoSend } from '#lib/mail/undo-send.ts';
+	import { textToDoc } from '#lib/mail/compose.ts';
 	import { startBodyDownloader } from '#lib/mail/body-downloader.ts';
 
 	const { data, children } = $props();
@@ -136,8 +137,17 @@
 	const overlayOpen = $derived(helpOpen || paletteOpen || composeInit != null);
 
 	// A new version is deployed. Offer the reload; and if the tab is in the
-	// background with nothing in flight (no compose open), just take it — the
-	// user comes back to the new version without having to do anything.
+	// background with nothing in flight, just take it — the user comes back to
+	// the new version without having to do anything. In flight means any
+	// composer (the dialog, a reply in the reader, a new message), or a search
+	// or selection the mail page reports: a reload would throw those away.
+	let pageBusy: (() => boolean) | null = null;
+	setContext('mail:busy', (busy: () => boolean) => {
+		pageBusy = busy;
+		return () => {
+			if (pageBusy === busy) pageBusy = null;
+		};
+	});
 	$effect(() => {
 		if (!updated.current) return;
 		untrack(() => {
@@ -148,7 +158,9 @@
 			});
 		});
 		const reloadWhenHidden = () => {
-			if (document.visibilityState === 'hidden' && composeInit == null) location.reload();
+			if (document.visibilityState !== 'hidden') return;
+			if (composeInit != null || document.querySelector('.compose') || pageBusy?.()) return;
+			location.reload();
 		};
 		document.addEventListener('visibilitychange', reloadWhenHidden);
 		return () => document.removeEventListener('visibilitychange', reloadWhenHidden);
@@ -176,15 +188,22 @@
 	function composeFromUrl() {
 		const p = page.url.searchParams;
 		if (p.get('compose') !== '1') return;
-		const to = p.get('to');
-		const cc = p.get('cc');
+		const list = (key: string) => {
+			const value = p.get(key);
+			if (!value) return undefined;
+			const out = value.split(/[,;]/).map((e) => ({ email: e.trim() })).filter((a) => a.email);
+			return out.length ? out : undefined;
+		};
+		const body = p.get('body');
 		openCompose({
-			to: to ? to.split(/[,;]/).map((e) => ({ email: e.trim() })).filter((a) => a.email) : undefined,
-			cc: cc ? cc.split(/[,;]/).map((e) => ({ email: e.trim() })).filter((a) => a.email) : undefined,
+			to: list('to'),
+			cc: list('cc'),
+			bcc: list('bcc'),
 			subject: p.get('subject') ?? undefined,
+			bodyDoc: body ? textToDoc(body) : undefined,
 		});
 		const url = new URL(location.href);
-		for (const k of ['compose', 'to', 'cc', 'subject', 'body']) url.searchParams.delete(k);
+		for (const k of ['compose', 'to', 'cc', 'bcc', 'subject', 'body']) url.searchParams.delete(k);
 		history.replaceState(history.state, '', url);
 	}
 

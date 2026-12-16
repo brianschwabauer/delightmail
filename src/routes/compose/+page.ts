@@ -11,17 +11,18 @@ export const load: PageLoad = ({ url }) => {
 
 	const mailto = url.searchParams.get('mailto');
 	if (mailto) {
-		// mailto:addr[,addr]?subject=..&body=..
+		// mailto:addr[,addr]?subject=..&body=..&cc=..&bcc=..  (RFC 6068: a `+` is
+		// a plus sign, not a space, so it survives the query parsing below).
 		const rest = mailto.replace(/^mailto:/i, '');
-		const [addr, qs] = rest.split('?');
-		if (addr) out.set('to', decodeURIComponent(addr));
-		const q = new URLSearchParams(qs ?? '');
-		const subject = q.get('subject');
-		const body = q.get('body');
-		const cc = q.get('cc');
-		if (subject) out.set('subject', subject);
-		if (body) out.set('body', body);
-		if (cc) out.set('cc', cc);
+		const at = rest.indexOf('?');
+		const addr = at < 0 ? rest : rest.slice(0, at);
+		const q = new URLSearchParams(at < 0 ? '' : rest.slice(at + 1).replaceAll('+', '%2B'));
+		const to = [decode(addr), q.get('to')].filter(Boolean).join(',');
+		if (to) out.set('to', to);
+		for (const key of ['subject', 'body', 'cc', 'bcc']) {
+			const value = q.get(key);
+			if (value) out.set(key, value);
+		}
 	} else {
 		// Web Share Target (GET): title / text / url.
 		const title = url.searchParams.get('title');
@@ -37,3 +38,12 @@ export const load: PageLoad = ({ url }) => {
 	out.set('compose', '1');
 	redirect(302, `/mail/inbox?${out}`);
 };
+
+/** A malformed escape (`%zz`) leaves the text as it was rather than failing the page. */
+function decode(text: string): string {
+	try {
+		return decodeURIComponent(text);
+	} catch {
+		return text;
+	}
+}

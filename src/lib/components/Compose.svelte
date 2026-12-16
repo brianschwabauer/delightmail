@@ -779,14 +779,15 @@
 		for (const f of ["to", "cc", "bcc"] as const) if (id === `${uid}-${f}`) return f;
 		return null;
 	}
-	/** The <Input> opens its panel on focus but only asks `onfilter` for options
-	 *  on an `input` event — so a freshly focused, empty field shows "No results".
-	 *  Nudge it with a synthetic input so the empty query runs and the panel
-	 *  opens on the recipient suggestions instead. */
-	function onFieldFocus(e: FocusEvent): void {
-		const field = recipientField(e.target);
-		if (!field) return;
-		const el = e.target as HTMLInputElement;
+	/** The <Input> only asks `onfilter` for options on an `input` event, so an
+	 *  empty field shows nothing. Merely arriving in it (the composer opening, Tab)
+	 *  leaves it that way: a list popping open over Subject and the body before
+	 *  you've asked for anything is in the way. Clicking into the empty field, or
+	 *  ↓ in it, asks: a synthetic input runs the empty query, which answers with
+	 *  the usual recipients. */
+	function suggestIfEmpty(target: EventTarget | null): void {
+		if (!recipientField(target)) return;
+		const el = target as HTMLInputElement;
 		if (el.value === "") el.dispatchEvent(new Event("input", { bubbles: true }));
 	}
 	/** Mirror each recipient field's draft text into `drafts` (the events bubble
@@ -1204,6 +1205,7 @@
 	// (a descendant) ever sees the key — and stop propagation so the message sends
 	// without a stray blank line. Handled here, not in onKeydown, for that reason.
 	function onKeydownCapture(e: KeyboardEvent): void {
+		if (e.key === "ArrowDown" && !e.ctrlKey && !e.metaKey && !e.altKey) suggestIfEmpty(e.target);
 		if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
 			e.preventDefault();
 			e.stopPropagation();
@@ -1532,7 +1534,7 @@
 		onkeydowncapture={onKeydownCapture}
 		onkeydown={onKeydown}
 		oninput={onFieldInput}
-		onfocusin={onFieldFocus}
+		onpointerup={(e) => suggestIfEmpty(e.target)}
 		ondragover={(e) => e.preventDefault()}
 		ondrop={onDrop}
 	>
