@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { Avatar, Checkbox } from '@delightstack/components';
 	import { ripple } from '@delightstack/utilities';
 	import Icon from './Icon.svelte';
@@ -22,6 +23,8 @@
 		onToggleSelect?: (index: number) => void;
 		/** Reports how many rows fit the viewport — drives PageUp/PageDown paging. */
 		onRows?: (rows: number) => void;
+		/** Scrolled near the last loaded row: time to load the next page. */
+		onNearEnd?: () => void;
 		/** Mobile swipe: right = archive, left = toggle read/unread. */
 		onSwipe?: (index: number, dir: 'archive' | 'read') => void;
 		/** Mobile long-press on a row — starts/extends a selection. */
@@ -52,6 +55,7 @@
 		onCursor,
 		onToggleSelect,
 		onRows,
+		onNearEnd,
 		onSwipe,
 		onLongPress,
 		selecting = false,
@@ -196,6 +200,12 @@
 	// Report the number of fully-visible rows so the page can page by a screenful.
 	$effect(() => {
 		onRows?.(Math.max(1, Math.floor(height / ROW_H)));
+	});
+
+	// Ask for the next page while there's still a screenful of rows to scroll.
+	$effect(() => {
+		const last = Math.ceil((scrollTop + height) / ROW_H);
+		if (total && last >= total - Math.ceil(height / ROW_H)) untrack(() => onNearEnd?.());
 	});
 
 	// Keep the keyboard cursor row visible.

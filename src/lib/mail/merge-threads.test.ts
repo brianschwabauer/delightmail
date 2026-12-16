@@ -9,14 +9,14 @@ const DESC = { field: 'last_message_at', direction: 'DESC' as const };
 describe('mergeThreads', () => {
 	it('returns a single source untouched', () => {
 		const threads = [t('a', 1), t('b', 9)];
-		expect(mergeThreads([{ threads, limit: 100 }], DESC)).toBe(threads);
+		expect(mergeThreads([{ threads, remaining: 0 }], DESC)).toBe(threads);
 	});
 
 	it('interleaves mailboxes newest first', () => {
 		const merged = mergeThreads(
 			[
-				{ threads: [t('p1', 50), t('p2', 10)], limit: 100 },
-				{ threads: [t('t1', 40), t('t2', 5)], limit: 100 },
+				{ threads: [t('p1', 50), t('p2', 10)], remaining: 0 },
+				{ threads: [t('t1', 40), t('t2', 5)], remaining: 0 },
 			],
 			DESC,
 		);
@@ -29,8 +29,8 @@ describe('mergeThreads', () => {
 		// them once they arrived, so they wait.
 		const merged = mergeThreads(
 			[
-				{ threads: [t('p1', 50), t('p2', 10)], limit: 100 },
-				{ threads: [t('t1', 40), t('t2', 30)], limit: 2 },
+				{ threads: [t('p1', 50), t('p2', 10)], remaining: 0 },
+				{ threads: [t('t1', 40), t('t2', 30)], remaining: 5 },
 			],
 			DESC,
 		);
@@ -43,9 +43,9 @@ describe('mergeThreads', () => {
 			[
 				{
 					threads: [t('p1', 0, { snoozed_until: 20 }), t('p2', 0, { snoozed_until: 90 })],
-					limit: 2,
+					remaining: 5,
 				},
-				{ threads: [t('t1', 0, { snoozed_until: 10 })], limit: 100 },
+				{ threads: [t('t1', 0, { snoozed_until: 10 })], remaining: 0 },
 			],
 			ASC,
 		);

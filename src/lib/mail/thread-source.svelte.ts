@@ -3,6 +3,7 @@
  * body / attachment-name search hits that map back to threads. The mail page
  * runs one per mailbox and merges them (see mergeThreads).
  */
+import { untrack } from 'svelte';
 import type { Mailbox } from '#lib/clients.ts';
 import type { Message, Thread } from '#lib/schema.ts';
 import { viewToQuery, folderOfView } from './views';
@@ -15,7 +16,12 @@ export interface ListState {
 	searching: boolean;
 	parsed: ReturnType<typeof parseSearchInput>;
 	scope: 'folder' | 'all';
+	/** The account the scope switcher narrows to, if any. */
+	account_id?: string;
 }
+
+/** How many rows a list asks for at first, and how many more each page adds. */
+export const PAGE = 100;
 
 const NONE_THREAD = { where: { thread_id: { in: ['__none__'] } }, limit: 1 };
 const NONE_MESSAGE = { where: { message_id: { in: ['__none__'] } }, limit: 1 };
@@ -25,6 +31,10 @@ export class ThreadSource {
 	readonly mailbox: Mailbox;
 	readonly #state: () => ListState;
 	readonly #me: string;
+	/** Rows added past the first page, and the list state they were added for —
+	 *  a new view or search starts again from one page. */
+	#extra = $state(0);
+	#extra_key = $state('');
 
 	// Pass REACTIVE query functions — the list handle re-queries automatically when
 	// its reactive deps (view / search state) change. (Recreating the handle or
@@ -93,6 +103,44 @@ export class ThreadSource {
 		return all;
 	});
 
+	/** Identifies the list being shown, so paging resets when it changes. */
+	#key(): string {
+		const { view, searching, parsed, scope, account_id } = this.#state();
+		return JSON.stringify([view, searching, searching ? parsed : null, scope, account_id]);
+	}
+
+	/** How many rows the list asks for right now. */
+	get limit(): number {
+		const first = this.#state().searching ? SEARCH_LIMIT : PAGE;
+		return this.#extra_key === this.#key() ? first + this.#extra : first;
+	}
+
+	/** Rows the query matched that haven't been loaded yet. */
+	get remaining(): number {
+		return Math.max(0, this.results.count - (this.results.items?.length ?? 0));
+	}
+
+	/** Grow the list by a page, unless a page is already on its way. */
+	loadMore(): void {
+		const loaded = this.results.items?.length ?? 0;
+		const limit = this.limit;
+		if (limit > loaded || limit >= this.results.count) return;
+		this.#grow(PAGE);
+	}
+
+	/** Ask for every row the query matched. */
+	loadAll(): void {
+		const missing = this.results.count - this.limit;
+		if (missing > 0) this.#grow(missing);
+	}
+
+	#grow(count: number): void {
+		const key = this.#key();
+		const extra = untrack(() => (this.#extra_key === key ? this.#extra : 0));
+		this.#extra_key = key;
+		this.#extra = extra + count;
+	}
+
 	constructor(mailbox: Mailbox, state: () => ListState, me: string) {
 		this.mailbox = mailbox;
 		this.#state = state;
@@ -100,15 +148,16 @@ export class ThreadSource {
 		const db = mailbox.db;
 
 		this.results = db.list('thread', () => {
-			const { searching, parsed, scope, view } = this.#state();
-			if (!searching) return viewToQuery(view, { me: this.#me || undefined });
-			const q = viewToQuery(scope === 'all' ? 'search' : view);
+			const { searching, parsed, scope, view, account_id } = this.#state();
+			const limit = this.limit;
+			if (!searching) return { ...viewToQuery(view, { me: this.#me || undefined, account_id }), limit };
+			const q = viewToQuery(scope === 'all' ? 'search' : view, { account_id });
 			const where: Record<string, unknown> = { ...(q.where ?? {}) };
 			if (parsed.folder) where.folder = { eq: parsed.folder };
 			if (parsed.starred) where.starred = true;
 			if (parsed.hasAttachment) where.has_attachments = true;
 			if (parsed.unread) where.unread_count = { gt: 0 };
-			return { ...q, where, term: parsed.term || undefined, limit: SEARCH_LIMIT };
+			return { ...q, where, term: parsed.term || undefined, limit };
 		});
 
 		this.messageHits = db.list('message', () => {
@@ -143,12 +192,6 @@ export class ThreadSource {
 				? { where: { id: { in: this.bodyThreadIds } }, limit: SEARCH_LIMIT }
 				: NONE_ID,
 		);
-	}
-
-	/** The most rows the view query returns; a full page may have more behind it. */
-	get limit(): number {
-		const { searching, view } = this.#state();
-		return searching ? SEARCH_LIMIT : (viewToQuery(view).limit ?? SEARCH_LIMIT);
 	}
 
 	get loading(): boolean {

@@ -33,6 +33,7 @@
 		setInline: (handler: ((init: ComposeInit) => boolean) | null) => void;
 	}>('mail:compose');
 	const drawer = getContext<{ open: () => void }>('mail:drawer');
+	const reportBusy = getContext<(busy: () => boolean) => () => void>('mail:busy');
 
 	const { data } = $props();
 	const { db, view } = $derived(data);
@@ -60,7 +61,20 @@
 
 	// Operators (from:, has:attachment, is:unread, is:starred, in:folder) are
 	// pulled out of the raw input; the remainder is the free-text term.
-	const parsed = $derived(parseSearchInput(searchTerm));
+	// The query follows the typing once it pauses, so a word typed quickly runs
+	// once instead of flashing the results for each of its prefixes.
+	const SEARCH_SETTLE_MS = 150;
+	let queryTerm = $state('');
+	$effect(() => {
+		const term = searchTerm;
+		if (!term) {
+			queryTerm = '';
+			return;
+		}
+		const timer = setTimeout(() => (queryTerm = term), SEARCH_SETTLE_MS);
+		return () => clearTimeout(timer);
+	});
+	const parsed = $derived(parseSearchInput(queryTerm));
 
 	// One list per mailbox (personal + each team), merged into the single list the
 	// page shows. Searches run in every mailbox too.
@@ -68,9 +82,13 @@
 		(mb) =>
 			new ThreadSource(mb, () => ({
 				view,
-				searching: searching && !!searchTerm,
+				searching: searching && !!queryTerm,
 				parsed,
 				scope: searchScope,
+				// An account scope narrows the query itself, so its list pages
+				// through that account's mail rather than filtering one page.
+				account_id:
+					scope.current !== 'all' && !scope.current.startsWith('org:') ? scope.current : undefined,
 			}), mailboxes.me),
 	);
 	onDestroy(() => {
@@ -79,6 +97,17 @@
 	/** The personal mailbox's list: its status drives the loading state. */
 	const results = sources[0].results;
 	const listLoading = $derived(sources.some((s) => s.loading));
+	/** The rows on screen are for an earlier search than the one typed. */
+	const searchStale = $derived(searching && (searchTerm !== queryTerm || (!!queryTerm && listLoading)));
+	/** Rows the queries matched but haven't loaded: the list grows as you near its end. */
+	const unloaded = $derived(sources.reduce((n, s) => n + s.remaining, 0));
+	function loadMore() {
+		for (const source of sources) if (source.remaining) source.loadMore();
+	}
+	/** Load every remaining row (wrapping to, or jumping to, the real last row). */
+	function loadAll() {
+		for (const source of sources) if (source.remaining) source.loadAll();
+	}
 
 	// Apply the optimistic action overlay (hidden threads + flag patches), then
 	// the client-only yazi filter over the loaded docs.
@@ -86,7 +115,7 @@
 		for (const source of sources) {
 			mailboxes.noteThreads(source.mailbox, source.threads.map((t) => String(t.id)));
 		}
-		const order = viewToQuery(searching && searchTerm && searchScope === 'all' ? 'search' : view)
+		const order = viewToQuery(searching && queryTerm && searchScope === 'all' ? 'search' : view)
 			.order?.[0];
 		let all = mergeThreads(sources, order);
 		all = all
@@ -166,6 +195,8 @@
 		window.addEventListener('dm:open-thread', onOpenThread);
 		return () => window.removeEventListener('dm:open-thread', onOpenThread);
 	});
+	// An update reload waits while you're in the middle of something here.
+	onMount(() => reportBusy(() => searching || filtering || selected.size > 0));
 	// Compose requests from anywhere (n, c, the FAB, the palette, an undone send)
 	// come here first: a reply goes into its conversation, a new message into the
 	// reading pane. A phone's new message keeps the full-screen dialog.
@@ -196,6 +227,13 @@
 		if (t) {
 			openId = t;
 			deepLinkPending = true;
+			// A reload (or the update reload) puts back the thread you were on; that
+			// is the app restoring itself, not you opening it. A link or a
+			// notification tap is a real navigation, and opens it for reading.
+			const entry = performance.getEntriesByType('navigation')[0] as
+				| PerformanceNavigationTiming
+				| undefined;
+			if (!isMobile.current && entry && entry.type !== 'navigate') autoOpened = t;
 			// Strip ?t= from THIS history entry so the entry under the reader is the
 			// plain list — the mirror effect below re-adds it (mobile as a pushed
 			// shallow entry, desktop in place), and phone-back from a notification
@@ -215,7 +253,8 @@
 	$effect(() => {
 		if (!deepLinkPending || !docs.length) return;
 		const id = openId;
-		const settled = !listLoading && db.synced;
+		const answered = !listLoading;
+		const settled = answered && db.synced;
 		untrack(() => {
 			const i = docs.findIndex((d) => String(d.id) === id);
 			if (i >= 0) {
@@ -223,17 +262,43 @@
 				deepLinkPending = false;
 				return;
 			}
-			if (!settled) return;
-			deepLinkPending = false;
-			// The thread has left this view (filed by triage, archived elsewhere,
-			// deleted). On desktop, open the newest thread instead of showing one
-			// the list can't point at; on mobile the reader is the whole screen and
-			// the list isn't visible, so the deep-linked thread stays open.
-			if (isMobile.current) return;
-			cursor = 0;
-			commit(String(docs[0].id));
+			if (settled) return leaveDeepLink();
+			// Before the first sync finishes, ask the thread's own mailbox whether it
+			// belongs in this view at all. One that has moved elsewhere can't show up
+			// later, so there's no reason to leave the cursor pointing at another row.
+			if (answered && id && !deepLinkChecked) {
+				deepLinkChecked = true;
+				void deepLinkInView(id).then((inView) => {
+					if (!inView && deepLinkPending && openId === id) leaveDeepLink();
+				});
+			}
 		});
 	});
+	let deepLinkChecked = false;
+	/** Whether a thread matches the current view's query (in its own mailbox). */
+	async function deepLinkInView(id: string): Promise<boolean> {
+		const mb = mailboxes.forThread(id);
+		const q = viewToQuery(view, { me: mailboxes.me || undefined });
+		try {
+			const res = await mb.db
+				.list('thread', { ...q, where: { ...(q.where ?? {}), id: { in: [id] } }, limit: 1 } as never)
+				.load();
+			return (res.items?.length ?? 0) > 0;
+		} catch {
+			return true;
+		}
+	}
+	/** The deep-linked thread isn't in this view (filed by triage, archived
+	 *  elsewhere, deleted). On desktop, open the newest thread instead of showing
+	 *  one the list can't point at; on mobile the reader is the whole screen and
+	 *  the list isn't visible, so the deep-linked thread stays open. */
+	function leaveDeepLink() {
+		deepLinkPending = false;
+		if (isMobile.current || !docs.length) return;
+		cursor = 0;
+		commit(String(docs[0].id));
+		autoOpened = String(docs[0].id);
+	}
 
 	// Mirror the open thread into the URL (?t=) so reload and the notification
 	// deep-link stay in sync. On MOBILE, opening additionally pushes a shallow
@@ -302,7 +367,47 @@
 		});
 	});
 
+	// The cursor names a thread, not a row number: when rows arrive above it (new
+	// mail, a stale first page replaced by the real one) or the list re-sorts, it
+	// stays on the thread it was on. A new view or search starts fresh.
+	const listKey = $derived(JSON.stringify([view, searching && queryTerm, searchScope, scope.current]));
+	let anchorKey = '';
+	let anchorId: string | null = null;
+	let anchorDocs: Thread[] | null = null;
+	$effect(() => {
+		const list = docs;
+		const at = cursor;
+		const key = listKey;
+		const loading = listLoading;
+		untrack(() => {
+			if (key !== anchorKey) {
+				anchorKey = key;
+				anchorId = null;
+			}
+			if (loading) return;
+			const here = list[at] ? String(list[at].id) : null;
+			if (list !== anchorDocs && anchorId && here !== anchorId) {
+				const i = list.findIndex((d) => String(d.id) === anchorId);
+				if (i >= 0) {
+					anchorDocs = list;
+					cursor = i;
+					return;
+				}
+			}
+			anchorDocs = list;
+			anchorId = here;
+		});
+	});
+
 	const title = $derived(viewTitle(view));
+	/** The header's count: every conversation in the view, loaded or not. With
+	 *  several mailboxes (or the f filter) the unloaded rows can't be counted
+	 *  exactly, so it reads "100+". */
+	const listCount = $derived(
+		!unloaded || (sources.length === 1 && !(filtering && filterText.trim()))
+			? docs.length + unloaded
+			: `${docs.length}+`,
+	);
 
 	let readingEl = $state<HTMLElement>();
 
@@ -492,6 +597,7 @@
 		const id = String(t.id);
 		clearCommit();
 		newMessage = null;
+		autoOpened = null;
 		warmAround(cursor);
 		if (isWarm(id, resolvedScheme(), mailboxes.forThread(id).org)) {
 			openId = id;
@@ -511,6 +617,16 @@
 	// The reader only marks-read once the list or reading pane holds focus, so
 	// browsing folders from the rail never silently reads mail.
 	let previewedView: string | null = null;
+	/** A thread the app opened on its own (the top row of a freshly loaded view,
+	 *  or the thread a reload restored). It stays unread until you engage with
+	 *  it: move to it, open it, or step into the reader. */
+	let autoOpened = $state<string | null>(null);
+	$effect(() => {
+		const id = openId;
+		untrack(() => {
+			if (autoOpened && autoOpened !== id) autoOpened = null;
+		});
+	});
 	$effect(() => {
 		const v = view;
 		untrack(() => {
@@ -533,9 +649,13 @@
 		untrack(() => {
 			if (previewedView === v) return;
 			previewedView = v;
-			if (isMobile.current || openId || deepLinkPending) return;
+			// A new message already in the reader (a mailto: link, a share, `c`
+			// before the list loaded) keeps it.
+			if (isMobile.current || openId || deepLinkPending || newMessage) return;
 			const t = docs[cursor] ?? docs[0];
-			if (t) commit(String(t.id));
+			if (!t) return;
+			commit(String(t.id));
+			autoOpened = String(t.id);
 		});
 	});
 
@@ -597,10 +717,13 @@
 		anchor = null; // a plain move re-anchors the next Shift-range
 		previewCursor();
 	}
-	/** Line move (j/k/↑/↓): wraps past the first/last row so you can loop around. */
+	/** Line move (j/k/↑/↓): wraps past the first/last row so you can loop around.
+	 *  The last row is the list's real last row, not the last one loaded. */
 	function moveLine(dir: -1 | 1) {
 		if (!docs.length) return;
 		const n = docs.length;
+		if (dir > 0 && cursor === n - 1 && unloaded) return loadMore();
+		if (dir < 0 && cursor === 0 && unloaded) return toEnd(false);
 		cursor = (((cursor + dir) % n) + n) % n;
 		anchor = null;
 		previewCursor();
@@ -614,6 +737,7 @@
 		const last = n - 1;
 		const STEP = 5;
 		const atEdge = dir < 0 ? cursor === 0 : cursor === last;
+		if (atEdge && unloaded) return dir < 0 ? toEnd(false) : loadMore();
 		const target = atEdge ? (dir < 0 ? last : 0) + dir * (STEP - 1) : cursor + dir * STEP;
 		cursor = clamp(target);
 		anchor = null;
@@ -625,6 +749,36 @@
 		anchor = null;
 		previewCursor();
 	}
+	/** A move to the real last row, waiting for the rest of the list to load. */
+	let pendingEnd = $state<{ extend: boolean } | null>(null);
+	let pendingEndTimer: ReturnType<typeof setTimeout> | null = null;
+	function toEnd(extend: boolean) {
+		loadAll();
+		pendingEnd = { extend };
+		// Never strand the keypress: if the rest doesn't arrive, settle for what did.
+		if (pendingEndTimer) clearTimeout(pendingEndTimer);
+		pendingEndTimer = setTimeout(landEnd, 8000);
+	}
+	function landEnd() {
+		if (pendingEndTimer) clearTimeout(pendingEndTimer);
+		pendingEndTimer = null;
+		const end = pendingEnd;
+		pendingEnd = null;
+		if (!end || !docs.length) return;
+		if (end.extend) extendTo(docs.length - 1);
+		else cursorTo(docs.length - 1);
+	}
+	$effect(() => {
+		if (!pendingEnd || unloaded || listLoading) return;
+		untrack(landEnd);
+	});
+	// Load the next page before the cursor reaches the end of what's loaded.
+	const PREFETCH_ROWS = 30;
+	$effect(() => {
+		if (!unloaded || listLoading || pendingEnd) return;
+		if (cursor < docs.length - PREFETCH_ROWS) return;
+		untrack(loadMore);
+	});
 	function scrollReading(dy: number) {
 		readingEl?.scrollBy({ top: dy, behavior: 'smooth' });
 	}
@@ -701,6 +855,7 @@
 			return;
 		}
 		if (!focus.is('list')) return;
+		if (where === 'bottom' && unloaded) return toEnd(extend);
 		const target = where === 'top' ? 0 : docs.length - 1;
 		if (extend) extendTo(target);
 		else cursorTo(target);
@@ -739,6 +894,7 @@
 		const t = docs[cursor];
 		if (!t) return;
 		commit(String(t.id));
+		autoOpened = null;
 		// In Drafts, opening means writing: the draft is right there in the reader.
 		if (view === 'drafts') requestFocus('reply');
 	}
@@ -1461,8 +1617,8 @@
 			{#if results.status !== 'loading'}
 				<span
 					class="count d-only"
-					title="{docs.length} {docs.length === 1 ? 'conversation' : 'conversations'}"
-					>{docs.length}</span>
+					title="{listCount} {listCount === 1 ? 'conversation' : 'conversations'}"
+					>{listCount}</span>
 			{/if}
 			<button class="iconbtn m-only" onclick={startSearch} aria-label="Search">
 				<Icon name="search" size={20} />
@@ -1530,7 +1686,7 @@
 			onClose={() => (snoozing = false)} />
 	{/if}
 
-	<div class="list-body">
+	<div class="list-body" class:stale={searchStale}>
 		<ThreadList
 			docs={docs}
 			{cursor}
@@ -1562,6 +1718,9 @@
 				toggleSelect();
 			}}
 			onRows={(n) => (listRows = n)}
+			onNearEnd={() => {
+				if (unloaded && !listLoading) loadMore();
+			}}
 			selecting={isMobile.current && selected.size > 0}
 			onLongPress={(i) => {
 				cursor = i;
@@ -1619,7 +1778,7 @@
 				threadId={slotId}
 				previewThread={slotDoc}
 				folder={(slotDoc?.folder as string | undefined) ?? null}
-				markReadActive={focus.is('list') || focus.is('reading')}
+				markReadActive={focus.is('reading') || (focus.is('list') && slotId !== autoOpened)}
 				holdSkeleton={i === shownSlot && skeletonHeld}
 				onScreen={i === shownSlot && !newMessage}
 				onReady={(id) => onSlotReady(i, id)}
@@ -1803,6 +1962,13 @@
 	.list-body {
 		flex: 1;
 		min-height: 0;
+		transition: opacity 200ms var(--ease-out, ease);
+	}
+	/* Results for an earlier search fade back while the new one runs; the delay
+	   keeps a quick answer from flickering. */
+	.list-body.stale {
+		opacity: 0.55;
+		transition-delay: 120ms;
 	}
 	.reading-pane {
 		position: relative;
