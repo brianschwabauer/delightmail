@@ -9,7 +9,7 @@
  */
 import { withOrg } from './org-url';
 
-export const BODY_VERSION = 7;
+export const BODY_VERSION = 8;
 
 /** `org` names a team mailbox; leave it out for the personal one (see org-url.ts). */
 export function bodyUrl(message_id: string, scheme: 'light' | 'dark', org?: string): string {

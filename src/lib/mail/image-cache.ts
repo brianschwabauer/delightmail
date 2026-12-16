@@ -67,12 +67,14 @@ export function proxiedImageUrl(url: string): string {
 	return `/api/img?u=${encodeURIComponent(url)}`;
 }
 
-const IMG_SRC = /(<img\b[^>]*?\ssrc=")(https?:\/\/[^"]+)(")/gi;
+// Protocol-relative URLs (`//host/x`) count too: they load from the sender's
+// server just the same.
+const IMG_SRC = /(<img\b[^>]*?\ssrc=")((?:https?:)?\/\/[^"]+)(")/gi;
 // url(...) in style attributes and <style> blocks. Quotes inside an attribute
 // arrive as &quot;.
-const CSS_URL = /url\(\s*(&quot;|"|'|)(https?:\/\/[^"')]+?)\1\s*\)/gi;
+const CSS_URL = /url\(\s*(&quot;|"|'|)((?:https?:)?\/\/[^"')]+?)\1\s*\)/gi;
 // The legacy `background="…"` attribute on table cells.
-const BG_ATTR = /(\sbackground=")(https?:\/\/[^"]+)(")/gi;
+const BG_ATTR = /(\sbackground=")((?:https?:)?\/\/[^"]+)(")/gi;
 
 /** HTML attribute text → the URL it encodes (sanitized output escapes `&`). */
 function decodeAttr(value: string): string {
@@ -85,6 +87,7 @@ function decodeAttr(value: string): string {
 
 /** Remote images are always fetched over https; plain http is upgraded. */
 function normalize(url: string): string {
+	if (url.startsWith('//')) return `https:${url}`;
 	return url.startsWith('http://') ? `https://${url.slice('http://'.length)}` : url;
 }
 

@@ -62,7 +62,7 @@
 	 * as a header goes in as a meta tag; the sandbox is the same either way.
 	 */
 	const BODY_CSP =
-		"default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https: data:";
+		"default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; font-src 'self' data:";
 	const srcdoc = $derived.by(() => {
 		const html = warmBody(url);
 		return html ? `<meta http-equiv="Content-Security-Policy" content="${BODY_CSP}">${html}` : undefined;

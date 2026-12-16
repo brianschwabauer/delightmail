@@ -86,6 +86,12 @@ describe('extractImageUrls / rewriteImageUrls', () => {
 		expect(out).toContain('src="data:image/png;base64,AAAA"');
 	});
 
+	it('treats protocol-relative URLs as remote', () => {
+		const rel = '<img src="//cdn.example.com/p.gif"><style>@font-face{src:url(//t.example/o.woff)}</style>';
+		expect(extractImageUrls(rel)).toEqual(['https://cdn.example.com/p.gif', 'https://t.example/o.woff']);
+		expect(rewriteImageUrls(rel)).not.toMatch(/["(]\/\//);
+	});
+
 	it('does not touch links, only images', () => {
 		const link = '<a href="https://example.com/x.png">x</a>';
 		expect(rewriteImageUrls(link)).toBe(link);

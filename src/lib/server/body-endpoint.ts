@@ -191,11 +191,10 @@ function bodyResponse(body: string, contentType: string): Response {
 			// own proxy ('self' — every remote URL is rewritten to /api/img), so a
 			// body can never make the reader's browser contact a sender: no read
 			// receipts, no IP or timing leaks, even for a URL the rewrite missed.
-			// Google Fonts stylesheets are the one external CSS host allowed — big
-			// senders (YouTube, marketing mail) link them, and blocking them only
-			// cost rendering fidelity. Fixed host, no script risk.
+			// Fonts likewise: an @font-face pointing at the sender's server is as
+			// good a read receipt as an image, so remote fonts never load.
 			'content-security-policy':
-				"default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https: data:",
+				"default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; font-src 'self' data:",
 		},
 	});
 }
