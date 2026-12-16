@@ -12,6 +12,7 @@ import {
 	handleImapAdd,
 	handleImapTest,
 	handleAccountLifecycle,
+	handleAccountHealth,
 	handleAccountDelete,
 } from './accounts';
 import {
@@ -122,6 +123,9 @@ async function route(event: RequestEvent): Promise<Response> {
 		if (action === 'pause' || action === 'resume' || action === 'resync') {
 			return handleAccountLifecycle(event, decodeURIComponent(parts[2]), action);
 		}
+	}
+	if (parts[1] === 'accounts' && parts[2] && parts[3] === 'health' && method === 'GET') {
+		return handleAccountHealth(event, decodeURIComponent(parts[2]));
 	}
 	if (parts[1] === 'accounts' && parts[2] && !parts[3] && method === 'DELETE') {
 		return handleAccountDelete(event, decodeURIComponent(parts[2]));

@@ -424,6 +424,25 @@ export async function handleAccountLifecycle(
 	return Response.json({ ok: true, account_id, status: action });
 }
 
+/** GET /api/accounts/:id/health — how fresh the account's sync is (status bar). */
+export async function handleAccountHealth(event: RequestEvent, account_id: string): Promise<Response> {
+	const penv = env(event);
+	const db = event.locals.db;
+	if (!penv?.SYNC || !event.locals.org_id || !db) {
+		return DelightError.badRequest('No mailbox').toResponse();
+	}
+	// Ownership, as in handleAccountLifecycle: only an account in THIS org's DO.
+	try {
+		await db.get('account', account_id);
+	} catch {
+		return DelightError.notFound('Account not found').toResponse();
+	}
+	const sync = penv.SYNC.get(penv.SYNC.idFromName(account_id)) as unknown as {
+		health(): Promise<unknown>;
+	};
+	return Response.json(await sync.health(), { headers: { 'cache-control': 'no-store' } });
+}
+
 /** DELETE /api/accounts/:id — remove an account: purge its SyncEngine + rows. */
 export async function handleAccountDelete(
 	event: RequestEvent,

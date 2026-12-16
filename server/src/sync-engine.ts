@@ -82,6 +82,19 @@ interface SyncState {
 	label_map_at?: number;
 	access_token?: string;
 	access_token_expiry?: number;
+	/** When a history sync last finished: how fresh this account's mail is. */
+	last_synced_at?: number;
+}
+
+/** What the app's status bar shows about an account (see health()). */
+export interface AccountHealth {
+	kind: string | null;
+	last_synced_at: number | null;
+	/** Gmail push is configured for this deployment. */
+	push: boolean;
+	push_expires_at: number | null;
+	/** The earliest pending job's due time. Long past means the alarm isn't firing. */
+	next_job_at: number | null;
 }
 
 // Exponential backoff ladder: 30s, 1m, 2m, 4m, 8m, 16m, then give up.
@@ -251,6 +264,20 @@ export class SyncEngine extends DurableObject<SyncEnv> {
 			backfill_total: undefined,
 		});
 		await this.scheduleJob('backfill_page', { page_token: null }, 0);
+	}
+	/** Read-only: how this account's sync is doing, for the status bar. */
+	async health(): Promise<AccountHealth> {
+		const s = this.#state();
+		const next = this.#sql
+			.exec(`SELECT MIN(run_at) AS at FROM job WHERE status = 'pending'`)
+			.toArray()[0] as unknown as { at: number | null } | undefined;
+		return {
+			kind: s.kind ?? null,
+			last_synced_at: s.last_synced_at ?? null,
+			push: !!this.env.GMAIL_PUBSUB_TOPIC,
+			push_expires_at: s.gmail_watch_expiry ?? null,
+			next_job_at: next?.at ?? null,
+		};
 	}
 	async destroyAccount(): Promise<void> {
 		// deleteAll() does NOT clear the alarm — without deleteAlarm() a removed
@@ -585,7 +612,7 @@ export class SyncEngine extends DurableObject<SyncEnv> {
 			pageToken = res.nextPageToken;
 		} while (pageToken);
 
-		this.#saveState({ gmail_history_id: latestHistoryId });
+		this.#saveState({ gmail_history_id: latestHistoryId, last_synced_at: Date.now() });
 	}
 
 	/**
@@ -644,7 +671,7 @@ export class SyncEngine extends DurableObject<SyncEnv> {
 			pageToken = list.nextPageToken;
 		} while (pageToken);
 		const profile = await gmail.getProfile();
-		this.#saveState({ gmail_history_id: profile.historyId });
+		this.#saveState({ gmail_history_id: profile.historyId, last_synced_at: Date.now() });
 	}
 
 	async #renewWatch(): Promise<void> {

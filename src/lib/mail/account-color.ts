@@ -1,8 +1,7 @@
 /**
- * A stable, distinct colour per account. Accounts rarely have one set, and the
- * old fallback painted every dot the same primary blue, so the colour carried
- * no information. Hues are spread around the OKLCH wheel and picked by a hash
- * of the account id, so an account keeps its colour across devices and reloads.
+ * A stable, distinct colour per account. The colour stored at connect time wins;
+ * an account without one gets a hue spread around the OKLCH wheel and picked by
+ * a hash of its id, so it keeps that colour across devices and reloads.
  */
 const HUES = [250, 25, 150, 300, 70, 195, 340, 110];
 

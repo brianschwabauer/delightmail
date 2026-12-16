@@ -69,15 +69,20 @@ const addressShape = (s: Builder) => ({
 // ---------------------------------------------------------------------------
 export const accountTable = Database.table('account', (s) => ({
 	id: s.primaryKey(),
-	kind: s.enum([
-		{ value: 'gmail', label: 'Gmail' },
-		{ value: 'imap', label: 'IMAP' },
-		{ value: 'cf_domain', label: 'Custom Domain' },
-	]),
+	// kind, status, color, display_name and status_detail reach the client: the
+	// sidebar, Settings and the status bar render them from the synced rows.
+	// The two enums are searchable (filters, no index rows), the rest carried.
+	kind: s
+		.enum([
+			{ value: 'gmail', label: 'Gmail' },
+			{ value: 'imap', label: 'IMAP' },
+			{ value: 'cf_domain', label: 'Custom Domain' },
+		])
+		.searchable(),
 	// Not `.email()` — for cf_domain accounts this holds the bare domain.
 	email: s.string().label('Email').searchable(),
-	display_name: s.string().label('Display name').optional(),
-	color: s.string().label('Color').optional(),
+	display_name: s.string().label('Display name').carried().optional(),
+	color: s.string().label('Color').carried().optional(),
 	status: s
 		.enum([
 			{ value: 'connecting', label: 'Connecting' },
@@ -86,8 +91,9 @@ export const accountTable = Database.table('account', (s) => ({
 			{ value: 'error', label: 'Error' },
 			{ value: 'paused', label: 'Paused' },
 		])
+		.searchable()
 		.default('connecting'),
-	status_detail: s.string().optional(),
+	status_detail: s.string().carried().optional(),
 	config: s
 		.object({
 			imap_host: s.string().optional(),

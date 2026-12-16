@@ -124,7 +124,7 @@
 				id: String(a.id),
 				label: (a.display_name || a.email) as string,
 				kind: a.kind as string | undefined,
-				color: accountColor(String(a.id), a.color as string | undefined),
+				color: accountColor(String(a.id), a.color),
 				org_id: mb.org_id,
 			}));
 		});
