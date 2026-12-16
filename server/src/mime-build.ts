@@ -101,7 +101,11 @@ export function buildMimeMessage(payload: ComposePayload): BuiltMessage {
 		// only a well-formed type/subtype (else fall back to a safe default).
 		const filename = headerSafe(att.filename ?? '').replace(/["\\]/g, '_');
 		const rawType = headerSafe(att.mime_type ?? '');
-		const contentType = /^[\w.+-]+\/[\w.+-]+$/.test(rawType) ? rawType : 'application/octet-stream';
+		// One parameter is allowed: a calendar reply's `method=REPLY`, which is what
+		// tells the organizer's calendar to record the answer.
+		const contentType = /^[\w.+-]+\/[\w.+-]+(?:; ?method=[A-Za-z]+)?$/.test(rawType)
+			? rawType
+			: 'application/octet-stream';
 		msg.addAttachment({ filename, contentType, data: att.base64 });
 	}
 

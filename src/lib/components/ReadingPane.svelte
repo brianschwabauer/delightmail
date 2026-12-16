@@ -12,6 +12,8 @@
 	import type { Message, Thread, ThreadEvent } from '#lib/schema.ts';
 	import { useMailboxes } from '#lib/mail/mailboxes.svelte.ts';
 	import NoteComposer from './NoteComposer.svelte';
+	import InviteCard from './InviteCard.svelte';
+	import { partstatOfSubject } from '#lib/mail/ics.ts';
 	import type { ThreadActionName } from '#lib/mail/actions.ts';
 	import {
 		threadSenderLabel,
@@ -308,6 +310,22 @@
 			map.set(String(a.message_id), list);
 		}
 		return map;
+	});
+	/** A calendar invite (.ics), shown as an event card above the chips. */
+	function isInvite(a: AttachmentDoc): boolean {
+		const mime = (a.mime_type ?? '').toLowerCase();
+		return mime.includes('calendar') || mime.includes('ics') || /\.ics$/i.test(a.filename ?? '');
+	}
+	/** The answer you last sent to an invite in this conversation, from its subject. */
+	const inviteAnswer = $derived.by(() => {
+		for (let i = docs.length - 1; i >= 0; i--) {
+			const m = docs[i];
+			// is_outbound isn't in the synced index rows; your own address is known.
+			if (!m.is_outbound && !m.sent_by && !isSelf(whoEmail(m), m)) continue;
+			const stat = partstatOfSubject(m.subject);
+			if (stat) return stat;
+		}
+		return null;
 	});
 	function attIcon(mime?: string): 'image' | 'calendar' | 'file' {
 		const m = (mime ?? '').toLowerCase();
@@ -947,12 +965,29 @@
 		const id = String(first.id);
 		// After this update settles, so it lands after the page's own reset-to-top
 		// for the swap. (Not rAF: it never fires in a hidden tab.)
-		void tick().then(() =>
+		void tick().then(() => {
 			articleEl
 				?.querySelector(`[data-mid="${CSS.escape(id)}"]`)
-				?.scrollIntoView({ block: 'start', behavior: 'instant' }),
-		);
+				?.scrollIntoView({ block: 'start', behavior: 'instant' });
+			settleHeader();
+		});
 	});
+	let headEl = $state<HTMLElement>();
+	/** The sticky header slides its subject away as you scroll. A jump that lands
+	 *  partway through that slide leaves the subject cut in half, so it finishes
+	 *  the other way: back to the top, where the subject shows in full (the
+	 *  message is near the top anyway, or the jump would have gone further). */
+	function settleHeader() {
+		if (!headEl) return;
+		let scroller = headEl.parentElement;
+		while (scroller && !/auto|scroll/.test(getComputedStyle(scroller).overflowY)) {
+			scroller = scroller.parentElement;
+		}
+		if (!scroller) return;
+		const slide = -parseFloat(getComputedStyle(headEl).top);
+		const offset = headEl.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+		if (offset < -0.5 && offset > -slide + 0.5) scroller.scrollBy({ top: offset, behavior: 'instant' });
+	}
 
 	// Mark unread messages read on open. Guarded to run once per thread so the
 	// save→re-query→effect cycle can't thrash the reactive engine.
@@ -1189,7 +1224,7 @@
 		style:--head-h="{headH}px">
 		<!-- Sticky, but offset by the subject block's height: once you scroll, the
 		     subject slides away and only the action row stays pinned. -->
-		<header class="thread-head" bind:clientHeight={headH}>
+		<header class="thread-head" bind:this={headEl} bind:clientHeight={headH}>
 			<div class="head-col">
 				<div class="title-block" bind:clientHeight={titleH}>
 					<div class="subject-row">
@@ -1265,6 +1300,22 @@
 									{/snippet}
 								</Button>
 							</Hint>
+							{#if composing && !dockVisible && dockMode === 'reply'}
+								<!-- Your reply or draft is below the fold: a way back to it that
+								     sits in the pinned row instead of floating over the mail. -->
+								<Hint label={composing.explicit ? 'Back to your reply' : 'Go to your draft'} keys={['r']}>
+									<Button
+										size="00"
+										dense
+										pill
+										translucent
+										class="neutral"
+										onclick={() => composerRef?.focusStart()}>
+										<Icon name="chevron-down" size={15} /><span class="pill-label"
+											>{composing.explicit ? 'Your reply' : 'Your draft'}</span>
+									</Button>
+								</Hint>
+							{/if}
 						{/if}
 						{#if team && onAssign}
 							<span class="tb-gap"></span>
@@ -1519,8 +1570,9 @@
 			<NoteComposer {db} threadId={String(threadId)} {members} me={mailboxes.me} team={!!team} />
 		{/if}
 	</div>
-	{#if composing && !dockVisible && onScreen && !veiled && dockMode === 'reply'}
-		<!-- Sticks to the bottom of the pane while the reply is below the fold. -->
+	{#if composing?.explicit && !dockVisible && onScreen && !veiled && dockMode === 'reply'}
+		<!-- Phone only (desktop has it in the pinned toolbar): sticks to the bottom
+		     of the screen while the reply you're writing is below the fold. -->
 		<div class="back-to-reply">
 			<button
 				transition:slide={{ duration: reduceMotion ? 0 : 160 }}
@@ -1651,6 +1703,9 @@
 							onTier={(tier) => (bareBodies[id] = tier !== 'design')}
 							onReady={() => markPainted(id)} />
 					</div>
+					{#each (attachmentsFor.get(id) ?? []).filter(isInvite).slice(0, 1) as invite (invite.id)}
+						<InviteCard attachmentId={invite.id} {org} message={m} answered={inviteAnswer} />
+					{/each}
 					{#if attachmentsFor.get(id)?.length}
 						<div class="attachments">
 							{#each attachmentsFor.get(id) ?? [] as att (att.id)}
@@ -2106,11 +2161,11 @@
 	}
 	/* "Your reply ↓": a zero-height sticky row at the bottom of the pane. */
 	.back-to-reply {
+		display: none;
 		position: sticky;
 		bottom: var(--space-4);
 		z-index: 2;
 		height: 0;
-		display: flex;
 		justify-content: center;
 		button {
 			position: relative;
@@ -2552,6 +2607,9 @@
 		}
 		.backbtn:active {
 			background: var(--color-bg-3);
+		}
+		.back-to-reply {
+			display: flex;
 		}
 		/* The desktop toolbar gives way to the page's fixed bottom action bar. */
 		.toolbar {

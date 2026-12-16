@@ -101,4 +101,17 @@ describe('buildMimeMessage', () => {
 		});
 		expect(raw).toContain('application/octet-stream');
 	});
+
+	it('keeps a calendar reply\'s method, and only that parameter', () => {
+		const build = (mime_type: string) =>
+			buildMimeMessage({
+				from: { email: 'a@b.com' },
+				to: [{ email: 'c@d.com' }],
+				subject: 'Accepted: Dinner',
+				text: 'yo',
+				attachments: [{ filename: 'invite.ics', mime_type, base64: Buffer.from('d').toString('base64') }],
+			}).raw;
+		expect(build('text/calendar; method=REPLY')).toContain('text/calendar; method=REPLY');
+		expect(build('text/calendar; charset=utf-8')).toContain('application/octet-stream');
+	});
 });
