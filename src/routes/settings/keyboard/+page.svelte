@@ -1,4 +1,5 @@
 <script lang="ts">
+	import HelpTip from '#lib/components/HelpTip.svelte';
 	import { onMount } from 'svelte';
 	import { Button, Input, toast } from '@delightstack/components';
 
@@ -65,12 +66,16 @@
 
 <svelte:head><title>Keyboard · Settings</title></svelte:head>
 
-<h2>Keyboard</h2>
-<p class="muted">DelightMail is keyboard-first. Press <kbd>?</kbd> anywhere for the live cheat-sheet.</p>
+<h2>
+	Keyboard
+	<HelpTip label="About shortcuts"><p>Press <kbd>?</kbd> anywhere in your mail for every shortcut.</p></HelpTip>
+</h2>
 
 <section>
-	<h3>Customize action keys</h3>
-	<p class="muted small">Override the key for common actions. Changes apply on the next mail-view load.</p>
+	<h3>
+		Customize action keys
+		<HelpTip label="About custom keys"><p>New keys take effect the next time your mail loads.</p></HelpTip>
+	</h3>
 	{#each OVERRIDABLE as o (o.def)}
 		<div class="edit-row">
 			<span class="desc">{o.desc}</span>
@@ -94,8 +99,6 @@
 <style>
 	h2 { font-size: var(--font-size-3); }
 	h3 { font-size: var(--font-size-1); margin: var(--space-4) 0 var(--space-2); }
-	.muted { color: var(--color-text-disabled); }
-	.small { font-size: var(--font-size-00, 0.78rem); }
 	.edit-row {
 		display: flex; align-items: center; gap: var(--space-3); padding: 6px 0;
 		border-bottom: 1px solid var(--color-border);

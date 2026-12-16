@@ -1,4 +1,5 @@
 <script lang="ts">
+	import HelpTip from '#lib/components/HelpTip.svelte';
 	import { Button, toast } from '@delightstack/components';
 	import type { UnsubscribeTask } from '#lib/schema.ts';
 
@@ -45,11 +46,13 @@
 
 <svelte:head><title>Subscriptions · Settings</title></svelte:head>
 
-<h2>Subscriptions</h2>
-<p class="muted">
-	Senders the AI flagged as unsubscribe candidates, grouped by domain. One-click (RFC 8058)
-	unsubscribes run server-side; others open the sender's page.
-</p>
+<h2>
+	Subscriptions
+	<HelpTip label="About subscriptions">
+		<p>Senders AI triage suggests unsubscribing from, grouped by domain.</p>
+		<p>Where the sender supports one-click unsubscribe it happens here; otherwise their page opens.</p>
+	</HelpTip>
+</h2>
 
 {#if grouped.length === 0}
 	<div class="empty muted">No unsubscribe suggestions yet. They appear as AI triage runs.</div>

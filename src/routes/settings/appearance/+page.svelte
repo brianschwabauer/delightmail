@@ -1,4 +1,5 @@
 <script lang="ts">
+	import HelpTip from '#lib/components/HelpTip.svelte';
 	import { onMount } from 'svelte';
 	import { Button, ButtonGroup, Input, toast } from '@delightstack/components';
 	import { applyTheme, applyDensity, currentTheme, currentDensity, type Theme, type Density } from '#lib/theme.ts';
@@ -141,7 +142,6 @@
 				onclick={() => setDensity(d.value)}>{d.label}</Button>
 		{/each}
 	</ButtonGroup>
-	<p class="muted">Compact fits more conversations on screen.</p>
 </section>
 
 <section>
@@ -154,11 +154,15 @@
 			Subtle sounds
 		</Button>
 	</ButtonGroup>
-	<p class="muted">A soft click when you archive or delete.</p>
 </section>
 
 <section>
-	<h3>Undo send</h3>
+	<h3>
+		Undo send
+		<HelpTip label="About undo send">
+			<p>How long a sent message waits before it leaves. Undo in the toast, or <kbd>Ctrl+Z</kbd>, takes it back.</p>
+		</HelpTip>
+	</h3>
 	<ButtonGroup>
 		{#each UNDO_CHOICES as n (n)}
 			<Button
@@ -167,21 +171,20 @@
 				onclick={() => setUndoSeconds(n)}>{n} seconds</Button>
 		{/each}
 	</ButtonGroup>
-	<p class="muted">
-		How long a sent message waits before it leaves. Press Undo in the toast, or Ctrl+Z, to take it back.
-	</p>
 </section>
 
 <section>
-	<h3>Notifications</h3>
+	<h3>
+		Notifications
+		<HelpTip label="About notifications">
+			<p>Important new mail notifies you even while the app is closed.</p>
+			<p>On iPhone, add the app to your home screen first.</p>
+		</HelpTip>
+	</h3>
 	{#if pushSupported}
 		<Button disabled={enablingPush} onclick={turnOnPush}>
 			{enablingPush ? 'Enabling…' : 'Enable push notifications'}
 		</Button>
-		<p class="muted">
-			Get notified of important new mail while the app is closed. On iPhone, install the app to
-			your home screen first.
-		</p>
 	{:else}
 		<p class="muted">This browser can't show push notifications.</p>
 	{/if}
@@ -194,7 +197,6 @@
 			<Button outline onclick={clearQuietHours}>Clear</Button>
 		{/if}
 	</div>
-	<p class="muted">No notifications during these hours, in your local time.</p>
 </section>
 
 <style>

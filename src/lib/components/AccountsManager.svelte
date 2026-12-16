@@ -6,6 +6,7 @@
 	 */
 	import { accountColor } from '#lib/mail/account-color.ts';
 	import { Button, Input, toast } from '@delightstack/components';
+	import HelpTip from './HelpTip.svelte';
 	import type { Mailbox } from '#lib/clients.ts';
 
 	const { mailbox }: { mailbox: Mailbox } = $props();
@@ -18,7 +19,9 @@
 	let addingDomain = $state(false);
 
 	// --- IMAP ---
-	let imap = $state({ email: '', imap_host: '', imap_port: 993, password: '' });
+	// The port is typed, not stepped: it's a number you look up, not one you nudge.
+	let imap = $state({ email: '', imap_host: '', imap_port: '993', password: '' });
+	const imapJson = () => JSON.stringify({ ...imap, imap_port: Number(imap.imap_port) || 993 });
 	let imapBusy = $state(false);
 	let imapTestResult = $state('');
 
@@ -29,7 +32,7 @@
 			const res = await fetch('/api/accounts/imap/test', {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
-				body: JSON.stringify(imap),
+				body: imapJson(),
 			});
 			const body = (await res.json()) as { ok: boolean; error?: string; folders?: string[] };
 			imapTestResult = body.ok
@@ -48,12 +51,12 @@
 			const res = await fetch('/api/accounts/imap', {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
-				body: JSON.stringify(imap),
+				body: imapJson(),
 			});
 			const body = (await res.json()) as { account_id?: string; message?: string };
 			if (body.account_id) {
 				toast(`Added ${imap.email}.`);
-				imap = { email: '', imap_host: '', imap_port: 993, password: '' };
+				imap = { email: '', imap_host: '', imap_port: '993', password: '' };
 			} else toast(body.message || 'Could not add the account.');
 		} catch (e) {
 			toast((e as Error).message);
@@ -100,13 +103,13 @@
 		}
 	}
 
-	function statusLabel(a: { status: string; status_detail?: string | null }): string {
+	function statusLabel(a: { status?: string | number; status_detail?: string | null }): string {
 		if (a.status === 'backfilling') return 'Backfilling…';
 		if (a.status === 'live') return 'Live';
 		if (a.status === 'error') return a.status_detail || 'Error';
 		if (a.status === 'connecting') return 'Connecting…';
 		if (a.status === 'paused') return 'Paused';
-		return a.status;
+		return String(a.status ?? '');
 	}
 
 	// --- lifecycle (pause / resume / resync / remove) ---
@@ -166,12 +169,12 @@
 		{#each accounts.items as a (a.id)}
 			<li>
 				<div class="acct-row">
-					<span class="dot" style:background={accountColor(String(a.id), a.color as string | undefined)}></span>
+					<span class="dot" style:background={accountColor(String(a.id), a.color)}></span>
 					<span class="email">
 						<strong>{a.display_name || a.email}</strong>
 						<small>{a.kind}</small>
 					</span>
-					<span class="status" class:err={a.status === 'error'}>{statusLabel(a as never)}</span>
+					<span class="status" class:err={a.status === 'error'}>{statusLabel(a)}</span>
 					<span class="acct-actions">
 						{#if a.status === 'paused'}
 							<Button size="0" transparent disabled={busyId === String(a.id)}
@@ -212,10 +215,12 @@
 </div>
 
 <div class="add domain">
-	<h3>Custom domain</h3>
-	<p class="hint muted">
-		Route a domain's mail here via Cloudflare Email Routing (catch-all → Send to Worker).
-	</p>
+	<h3>
+		Custom domain
+		<HelpTip label="About custom domains">
+			<p>Route the domain's mail here with Cloudflare Email Routing: a catch-all rule that sends to this Worker.</p>
+		</HelpTip>
+	</h3>
 	<div class="domain-row">
 		<Input bind:value={domain} placeholder="example.com" />
 		<Button disabled={addingDomain} onclick={connectDomain}>
@@ -225,15 +230,17 @@
 </div>
 
 <div class="add domain">
-	<h3>IMAP / SMTP</h3>
-	<p class="hint muted">
-		Any provider (Fastmail, iCloud, self-hosted…). Uses an app password. IMAP polling is gated on
-		the R1 socket spike — the connection test tells you if it works on this deployment.
-	</p>
+	<h3>
+		IMAP / SMTP
+		<HelpTip label="About IMAP accounts">
+			<p>Any provider (Fastmail, iCloud, your own server), signed in with an app password.</p>
+			<p>Test connection tells you whether this server can reach it.</p>
+		</HelpTip>
+	</h3>
 	<div class="imap-grid">
 		<Input bind:value={imap.email} placeholder="you@example.com" label="Email" />
 		<Input bind:value={imap.imap_host} placeholder="imap.example.com" label="IMAP host" />
-		<Input type="number" bind:value={imap.imap_port} label="Port" />
+		<Input bind:value={imap.imap_port} inputmode="numeric" pattern="[0-9]*" label="Port" />
 		<Input type="password" bind:value={imap.password} placeholder="app password" label="Password" />
 	</div>
 	<div class="imap-actions">

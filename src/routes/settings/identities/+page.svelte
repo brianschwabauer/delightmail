@@ -1,4 +1,5 @@
 <script lang="ts">
+	import HelpTip from '#lib/components/HelpTip.svelte';
 	import { Button, Input, toast } from '@delightstack/components';
 	import { docToText, textToDoc } from '#lib/mail/compose.ts';
 
@@ -77,12 +78,13 @@
 
 <svelte:head><title>Identities · Settings</title></svelte:head>
 
-<h2>Identities</h2>
-<p class="muted">
-	Addresses you can send as. Compose picks the default; <kbd>Ctrl+J</kbd> cycles the rest.
-	New addresses appear here automatically when an account connects or a catch-all
-	alias first receives mail.
-</p>
+<h2>
+	Identities
+	<HelpTip label="About identities">
+		<p>The addresses you can send as. A new message starts from the default; <kbd>Ctrl+J</kbd> in the composer switches.</p>
+		<p>Addresses appear here when an account connects, or when a catch-all alias first receives mail.</p>
+	</HelpTip>
+</h2>
 
 {#if docs.length}
 	<ul class="ids">

@@ -18,23 +18,42 @@
 		if (open) void tick().then(() => headerEl?.querySelector('input')?.focus());
 	});
 
+	/** One row per action: keys that do the same thing (j and ↓, n and c) share it. */
+	interface Row {
+		description: string;
+		keys: string[];
+	}
 	const groups = $derived.by(() => {
-		const bindings = kb.activeBindings().filter((b) => {
+		const bindings = kb.activeBindings().filter((b: Binding) => {
 			if (!filter) return true;
 			const q = filter.toLowerCase();
 			return b.description.toLowerCase().includes(q) || b.keys.toLowerCase().includes(q);
 		});
-		const map = new Map<string, Binding[]>();
+		const map = new Map<string, Row[]>();
 		for (const b of bindings) {
-			const list = map.get(b.group) ?? [];
-			if (!list.some((x) => x.keys === b.keys)) list.push(b);
-			map.set(b.group, list);
+			const rows = map.get(b.group) ?? [];
+			const row = rows.find((r) => r.description === b.description);
+			if (!row) rows.push({ description: b.description, keys: [b.keys] });
+			else if (!row.keys.includes(b.keys)) row.keys.push(b.keys);
+			map.set(b.group, rows);
 		}
 		return [...map.entries()];
 	});
 
-	function keyParts(keys: string): string[] {
-		return keys.split(' ');
+	const GLYPHS: Record<string, string> = {
+		ArrowUp: '↑',
+		ArrowDown: '↓',
+		ArrowLeft: '←',
+		ArrowRight: '→',
+		Enter: '↵',
+		Escape: 'Esc',
+		Shift: '⇧',
+		PageUp: 'PgUp',
+		PageDown: 'PgDn',
+	};
+	/** A chord's keys as they read on a keyboard: `Ctrl+ArrowDown` → Ctrl ↓. */
+	function keyParts(keys: string): string[][] {
+		return keys.split(' ').map((step) => step.split('+').map((k) => GLYPHS[k] ?? k));
 	}
 </script>
 
@@ -54,14 +73,17 @@
 				{#each groups as [group, bindings] (group)}
 					<section>
 						<h3>{group}</h3>
-						{#each bindings as b (b.keys)}
+						{#each bindings as row (row.description)}
 							<div class="binding">
 								<span class="keys">
-									{#each keyParts(b.keys) as part, i (i)}
-										<kbd>{part}</kbd>
+									{#each row.keys as keys, k (keys)}
+										{#if k > 0}<span class="or">/</span>{/if}
+										{#each keyParts(keys) as step, i (i)}
+											<kbd>{step.join(' ')}</kbd>
+										{/each}
 									{/each}
 								</span>
-								<span class="desc">{b.description}</span>
+								<span class="desc">{row.description}</span>
 							</div>
 						{/each}
 					</section>
@@ -135,9 +157,16 @@
 	}
 	.keys {
 		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: center;
 		gap: 3px;
-		min-width: 108px;
+		width: 128px;
 		flex-shrink: 0;
+	}
+	.or {
+		color: var(--color-text-disabled);
+		font-size: 0.85em;
+		padding: 0 1px;
 	}
 	kbd {
 		font-family: var(--font-mono);
