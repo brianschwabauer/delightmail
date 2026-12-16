@@ -84,6 +84,9 @@ interface SyncState {
 	access_token_expiry?: number;
 	/** When a history sync last finished: how fresh this account's mail is. */
 	last_synced_at?: number;
+	/** The account row may show a sync error that the next good sync clears.
+	 *  Unset (errors from before this existed) counts as maybe. */
+	row_error?: boolean;
 }
 
 /** What the app's status bar shows about an account (see health()). */
@@ -126,6 +129,7 @@ interface MailboxStub {
 	migrationTick(): Promise<{ pending: boolean }>;
 	broadcastMail(event: Record<string, unknown>): void;
 	update(entity_type: string, id: string, data: Record<string, unknown>): unknown;
+	get(entity_type: string, id: string): unknown;
 	applyRemoteFlagChange(payload: unknown): Promise<void>;
 	clearPendingProviderOps(gmail_ids: string[]): Promise<void>;
 	markSendResult(
@@ -613,6 +617,7 @@ export class SyncEngine extends DurableObject<SyncEnv> {
 		} while (pageToken);
 
 		this.#saveState({ gmail_history_id: latestHistoryId, last_synced_at: Date.now() });
+		await this.#clearRowError();
 	}
 
 	/**
@@ -672,6 +677,26 @@ export class SyncEngine extends DurableObject<SyncEnv> {
 		} while (pageToken);
 		const profile = await gmail.getProfile();
 		this.#saveState({ gmail_history_id: profile.historyId, last_synced_at: Date.now() });
+		await this.#clearRowError();
+	}
+
+	/**
+	 * Mail is flowing again, so an error a failed job left on the account row
+	 * is over. Nothing else sets it back: a transient Gmail 429 or a CPU reset
+	 * showed as an error for good. Reads the row only while one may be there.
+	 */
+	async #clearRowError(): Promise<void> {
+		const s = this.#state();
+		if (s.row_error === false || !s.account_id) return;
+		try {
+			const row = (await this.#mailbox().get('account', s.account_id)) as { status?: string } | null;
+			if (row?.status === 'error') {
+				await this.#mailbox().update('account', s.account_id, { status: 'live', status_detail: null });
+			}
+			this.#saveState({ row_error: false });
+		} catch (err) {
+			console.error('[SyncEngine] clearing the account error failed:', err);
+		}
 	}
 
 	async #renewWatch(): Promise<void> {
@@ -1288,6 +1313,7 @@ export class SyncEngine extends DurableObject<SyncEnv> {
 
 	async #reportError(message: string): Promise<void> {
 		await this.#setAccountStatus('error');
+		this.#saveState({ row_error: true });
 		const s = this.#state();
 		if (s.account_id) {
 			try {
