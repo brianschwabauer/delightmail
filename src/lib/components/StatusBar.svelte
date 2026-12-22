@@ -190,7 +190,7 @@
 		background: var(--color-bg-2);
 		border-top: 1px solid var(--color-border);
 		font-size: var(--font-size-00);
-		color: var(--color-text-disabled);
+		color: var(--color-text-muted);
 	}
 	.pill {
 		display: inline-flex;
@@ -203,7 +203,7 @@
 		color: var(--color-warning, #b25d09);
 	}
 	.pill.pending {
-		color: var(--color-text-disabled);
+		color: inherit;
 		font-weight: normal;
 	}
 	.led {
@@ -228,7 +228,7 @@
 		border-left: 1px solid var(--color-border);
 		border-radius: 0;
 		background: none;
-		color: var(--color-text-disabled);
+		color: inherit;
 		font: inherit;
 		white-space: nowrap;
 		text-overflow: ellipsis;
