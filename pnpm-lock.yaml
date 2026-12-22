@@ -9,35 +9,35 @@ importers:
   .:
     dependencies:
       '@delightstack/ai':
-        specifier: ^1.2.1
-        version: 1.2.1(svelte@5.57.3)
+        specifier: ^1.3.0
+        version: 1.3.0(svelte@5.57.3)
       '@delightstack/auth':
-        specifier: ^1.7.1
-        version: 1.7.1(@sveltejs/kit@3.1.1(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)(typescript@6.0.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)
+        specifier: ^1.8.0
+        version: 1.8.0(@sveltejs/kit@3.1.1(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)(typescript@6.0.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)
       '@delightstack/components':
-        specifier: ^2.4.0
-        version: 2.4.0(@delightstack/styles@1.4.0)(svelte@5.57.3)
+        specifier: ^2.9.0
+        version: 2.9.0(@delightstack/styles@1.6.0)(svelte@5.57.3)
       '@delightstack/database':
-        specifier: ^3.2.0
-        version: 3.2.0(svelte@5.57.3)
+        specifier: ^3.2.5
+        version: 3.2.5(svelte@5.57.3)
       '@delightstack/editor':
-        specifier: ^2.2.0
-        version: 2.2.0(@delightstack/components@2.4.0(@delightstack/styles@1.4.0)(svelte@5.57.3))(svelte@5.57.3)
+        specifier: ^2.3.2
+        version: 2.3.2(@delightstack/components@2.9.0(@delightstack/styles@1.6.0)(svelte@5.57.3))(svelte@5.57.3)
       '@delightstack/images':
-        specifier: ^1.2.2
-        version: 1.2.2(svelte@5.57.3)
+        specifier: ^1.2.8
+        version: 1.2.8(svelte@5.57.3)
       '@delightstack/rate-limiter':
         specifier: ^1.1.0
         version: 1.1.0
       '@delightstack/styles':
-        specifier: ^1.4.0
-        version: 1.4.0
+        specifier: ^1.6.0
+        version: 1.6.0
       '@delightstack/utilities':
-        specifier: ^1.4.0
-        version: 1.4.0(svelte@5.57.3)
+        specifier: ^1.6.0
+        version: 1.6.0(svelte@5.57.3)
       '@delightstack/websocket':
-        specifier: ^2.4.0
-        version: 2.4.0(svelte@5.57.3)
+        specifier: ^2.5.0
+        version: 2.5.0(svelte@5.57.3)
       hast-util-sanitize:
         specifier: ^5.0.2
         version: 5.0.2
@@ -104,9 +104,6 @@ packages:
     resolution: {integrity: sha512-Nq8OhGWiZIZGV6hLHoyAKLLcJihP/xFeBMGJoUrxTX2psI8dCifzLhZISFb+VWS3wFMRDmCGw5R+dOySCqPLhw==}
     engines: {node: '>=6.9.0'}
 
-  '@cfcs/core@0.0.6':
-    resolution: {integrity: sha512-FxfJMwoLB8MEMConeXUCqtMGqxdtePQxRBOiGip9ULcYYam3WfCgoY6xdnMaSkYvRvmosp5iuG+TiPofm65+Pw==}
-
   '@cloudflare/containers@0.1.1':
     resolution: {integrity: sha512-YTdobRTnTlUOUPMFemufH367A9Z8pDfZ+UboYMLbGpO0VlvEXZDiioSmXPQMHld2vRtkL31mcRii3bcbQU6fdw==}
 
@@ -160,19 +157,16 @@ packages:
     resolution: {integrity: sha512-IchNf6dN4tHoMFIn/7OE8LWZ19Y6q/67Bmf6vnGREv8RSbBVb9LPJxEcnwrcwX6ixSvaiGoomAUvu4YSxXrVgw==}
     engines: {node: '>=12'}
 
-  '@daybrush/utils@1.13.0':
-    resolution: {integrity: sha512-ALK12C6SQNNHw1enXK+UO8bdyQ+jaWNQ1Af7Z3FNxeAwjYhQT7do+TRE4RASAJ3ObaS2+TJ7TXR3oz2Gzbw0PQ==}
-
-  '@delightstack/ai@1.2.1':
-    resolution: {integrity: sha512-srFb8m9nmHe6jNMzpgg/WmFqF1ihPwjBV7XLc70jASoYAQEq8cpBVXmkVOqtyllKSauFXwuICXp46BAtRvcvMw==}
+  '@delightstack/ai@1.3.0':
+    resolution: {integrity: sha512-BJ/lAWJEsFzNoPyWM2BZHYfhfEornWQA/3veuanak54MXC0lgLIvk5FEy045upiJ6Hy55IAT7fikze2WVREjPw==}
     peerDependencies:
       svelte: ^5.36.0
     peerDependenciesMeta:
       svelte:
         optional: true
 
-  '@delightstack/auth@1.7.1':
-    resolution: {integrity: sha512-t8zIchkEmm2E7Y8i40avXe7KYx5OPcdD9F7CshS783w2VbvXwpxNHo/QSglvY3Xut31RbVfKMGON5dlhN8ZB7g==}
+  '@delightstack/auth@1.8.0':
+    resolution: {integrity: sha512-LZJ/AuIXyYSc0Iw740EV54eeNDVQGGOLp7DuMEbW+2IrBEisX0z5xKctvVG+rQIeOwg5f1UIQ3QFtIJjXy8ZKw==}
     peerDependencies:
       '@sveltejs/kit': ^2.0.0
       svelte: ^5.36.0
@@ -182,13 +176,13 @@ packages:
       svelte:
         optional: true
 
-  '@delightstack/components@2.4.0':
-    resolution: {integrity: sha512-zrL402YHpLJ/ims9GmCWf/sohAVY+xckLSTt/0eSoM7kHUt1Cl4yC6cPTn0TqQfShbBqaVYeQAetCB1lAYHYUw==}
+  '@delightstack/components@2.9.0':
+    resolution: {integrity: sha512-TXh24aVSPXSuxYC3vm1+JkLqXn6VzYW+VxXRpUOCffYMkhEbvsF7eLT3R5t1p097mZuf1wegbT6/VBJGkNyJuA==}
     hasBin: true
     peerDependencies:
-      '@delightstack/styles': ^1.4.0
+      '@delightstack/styles': ^1.6.0
       hls.js: '>=1.4.0'
-      pdfjs-dist: '>=4.0.0'
+      pdfjs-dist: '>=6.2.108'
       svelte: ^5.36.0
       three: '>=0.150.0'
     peerDependenciesMeta:
@@ -199,8 +193,8 @@ packages:
       three:
         optional: true
 
-  '@delightstack/database@3.2.0':
-    resolution: {integrity: sha512-hLxbS+ze3U2hB++UM5efpdeEGihKpAIxwMTjs9lSbSMqAVGGnKusPHT8/FNOBraYVrhH5T6ddpicRMAWNx9w0g==}
+  '@delightstack/database@3.2.5':
+    resolution: {integrity: sha512-HRg5M4kBoRlhgmz3XJLleltyZMfRCyheZ+4VajocS0YupeaUA8vqn/62XOvcwv9v60weM9r7+32Z7NaM2HocIg==}
     peerDependencies:
       svelte: ^5.36.0
     peerDependenciesMeta:
@@ -210,45 +204,36 @@ packages:
   '@delightstack/diff@1.1.2':
     resolution: {integrity: sha512-p1ct17VEA2LdEYrMt9y7TRm4TZdMFGfDB8IjJ+HBIGn8RX1mD8T0BjBH8r6qKtloa9gGgE5N1XUwDy5V87Odmg==}
 
-  '@delightstack/editor@2.2.0':
-    resolution: {integrity: sha512-guHEbArAqtJJxvIkYivKHREFZLlpO/Ppk9Gd5AhJn8dNsrJIHGOqXcuk/+twhxDn4kWjGcWD7sqcCcUtDt2tMw==}
+  '@delightstack/editor@2.3.2':
+    resolution: {integrity: sha512-EC46Epwkw+xCE8R6m1cXjRMWA3Ou1RchWvdgi4q/TDBh5P/y5GIPu5oeYdOD+a4Jb+jvGLeIttN62kdgKYTE7A==}
     peerDependencies:
-      '@delightstack/components': ^2.4.0
+      '@delightstack/components': ^2.9.0
       svelte: ^5.36.0
     peerDependenciesMeta:
       svelte:
         optional: true
 
-  '@delightstack/images@1.2.2':
-    resolution: {integrity: sha512-BeLw7AmJT8QfCwtonyIIDwuy2GRNFRCOFvn5jqUjsZUcTuxMwDtg6NYlGz+fG8RQhFS6WNH6/1jSgk1EBFPr8w==}
+  '@delightstack/images@1.2.8':
+    resolution: {integrity: sha512-YvDf4nIEkywFZuab81Ao+Pq9n3HaGc0XOFFF4b7G5hpe3g6Jb7lE2Y1UST4S4jNzBfZwcG32QAV+4rm72ZBpzA==}
 
   '@delightstack/rate-limiter@1.1.0':
     resolution: {integrity: sha512-qs610jdLFBLCNhE+SbeLDBjLTMYCt9IRcEzS1Pnhe5AQDjWcCkZ6/NV3M4TaBklCh6tJcj15jvkbyZ2z2/DkZg==}
 
-  '@delightstack/styles@1.4.0':
-    resolution: {integrity: sha512-q8esXlzepjtwImbpNhS0MGtOZLZZZzdM6FlvG8i/aNuZxLaTUX3aB+gvAEvKIuCwGtipQJSNk5yV5q+cD2sqEw==}
+  '@delightstack/styles@1.6.0':
+    resolution: {integrity: sha512-+e3jr7ICPUyUEHyVZj8eikrHdcYMYI5AkOQAix9pOiAsyXZrbYKyLyMtYH7f2s7Z0Ql5Q1CUIULGouHiQxNDIQ==}
 
-  '@delightstack/utilities@1.4.0':
-    resolution: {integrity: sha512-B9Qtw2pRimns0XhH35R0Ejhz3SIrKQrqrHkFkjiHVgCzoyxoatadlgfVyXkFPWKuneObj1YkowSzMVidhFdMvw==}
+  '@delightstack/utilities@1.6.0':
+    resolution: {integrity: sha512-5uB9oXu6gOgHNN0B9WieBCPQe21jID6KCqqpzQ0PAYJkAKduV8ICDycQ/ShxlWxxz27uBGC4mvXBvANBE80UIw==}
     peerDependencies:
       svelte: ^5.36.0
 
-  '@delightstack/websocket@2.4.0':
-    resolution: {integrity: sha512-y5EC08RsDvXj2WSnC8jSx1KDC5eiJh4sYuP6w2Z+fLXLUGql0EzqQihB098ju3TSEPV7aDHkJs8oOebjrOBjeA==}
+  '@delightstack/websocket@2.5.0':
+    resolution: {integrity: sha512-xc3CenpY8bWZt5bC14LyOcmfzrW00RSAeHfW/MHf9qWH3rjHxzQADqYkZ+VFBw50QSuZM3Up8BUzPjZ+ROt/Aw==}
     peerDependencies:
       svelte: ^5.36.0
     peerDependenciesMeta:
       svelte:
         optional: true
-
-  '@egjs/children-differ@1.0.1':
-    resolution: {integrity: sha512-DRvyqMf+CPCOzAopQKHtW+X8iN6Hy6SFol+/7zCUiE5y4P/OB8JP8FtU4NxtZwtafvSL4faD5KoQYPj3JHzPFQ==}
-
-  '@egjs/component@3.0.5':
-    resolution: {integrity: sha512-cLcGizTrrUNA2EYE3MBmEDt2tQv1joVP1Q3oDisZ5nw0MZDx2kcgEXM+/kZpfa/PAkFvYVhRUZwytIQWoN3V/w==}
-
-  '@egjs/list-differ@1.0.1':
-    resolution: {integrity: sha512-OTFTDQcWS+1ZREOdCWuk5hCBgYO4OsD30lXcOCyVOAjXMhgL5rBRDnt/otb6Nz8CzU0L/igdcaQBDLWc4t9gvg==}
 
   '@emnapi/runtime@1.11.3':
     resolution: {integrity: sha512-Xz4Tpyki7XyrpbUK1jR1AhdAdaXyhhY4lZ3neLodmhpuWfy2PAQN5B46sAiU4liOXGLkHypn/qU+jvfWSCYYLA==}
@@ -753,18 +738,6 @@ packages:
   '@rolldown/pluginutils@1.1.0':
     resolution: {integrity: sha512-K+NU2HDCEem4sClgHH4ZZXwdJeNFkJo+hRk479DIwdIviAPN2hFJH1KHHwg8CxHQXvi0M5XY4deTXINfIiSG6w==}
 
-  '@scena/dragscroll@1.4.0':
-    resolution: {integrity: sha512-3O8daaZD9VXA9CP3dra6xcgt/qrm0mg0xJCwiX6druCteQ9FFsXffkF8PrqxY4Z4VJ58fFKEa0RlKqbsi/XnRA==}
-
-  '@scena/event-emitter@1.0.5':
-    resolution: {integrity: sha512-AzY4OTb0+7ynefmWFQ6hxDdk0CySAq/D4efljfhtRHCOP7MBF9zUfhKG3TJiroVjASqVgkRJFdenS8ArZo6Olg==}
-
-  '@scena/matrix@1.1.1':
-    resolution: {integrity: sha512-JVKBhN0tm2Srl+Yt+Ywqu0oLgLcdemDQlD1OxmN9jaCTwaFPZ7tY8n6dhVgMEaR9qcR7r+kAlMXnSfNyYdE+Vg==}
-
-  '@shopify/draggable@1.2.1':
-    resolution: {integrity: sha512-hYKhd99nl1mkO4ybA8i3rxvZgYS2A4Imcxpq7BoUu7h4LmFt997YxHLy8Mm5J7ST+G4DTQXqBsTx9mDid6piZg==}
-
   '@simplewebauthn/browser@13.3.0':
     resolution: {integrity: sha512-BE/UWv6FOToAdVk0EokzkqQQDOWtNydYlY6+OrmiZ5SCNmb41VehttboTetUM3T/fr6EAFYVXjz4My2wg230rQ==}
 
@@ -923,12 +896,6 @@ packages:
   core-js-pure@3.49.0:
     resolution: {integrity: sha512-XM4RFka59xATyJv/cS3O3Kml72hQXUeGRuuTmMYFxwzc9/7C8OYTaIR/Ji+Yt8DXzsFLNhat15cE/JP15HrCgw==}
 
-  css-styled@1.0.8:
-    resolution: {integrity: sha512-tCpP7kLRI8dI95rCh3Syl7I+v7PP+2JYOzWkl0bUEoSbJM+u8ITbutjlQVf0NC2/g4ULROJPi16sfwDIO8/84g==}
-
-  css-to-mat@1.1.1:
-    resolution: {integrity: sha512-kvpxFYZb27jRd2vium35G7q5XZ2WJ9rWjDUMNT36M3Hc41qCrLXFM5iEKMGXcrPsKfXEN+8l/riB4QzwwwiEyQ==}
-
   deepmerge@4.3.1:
     resolution: {integrity: sha512-3sUqbMEc77XqpdNO7FRyRog+eW3ph+GYCbj+rK+uYyRMuwsVy0rMiVtPn+QJlKFvWP/1PYpapqYn0Me2knFn+A==}
     engines: {node: '>=0.10.0'}
@@ -999,16 +966,10 @@ packages:
   focus-trap@7.8.0:
     resolution: {integrity: sha512-/yNdlIkpWbM0ptxno3ONTuf+2g318kh2ez3KSeZN5dZ8YC6AAmgeWz+GasYYiBJPFaYcSAPeu4GfhUaChzIJXA==}
 
-  framework-utils@1.1.0:
-    resolution: {integrity: sha512-KAfqli5PwpFJ8o3psRNs8svpMGyCSAe8nmGcjQ0zZBWN2H6dZDnq+ABp3N3hdUmFeMrLtjOCTXD4yplUJIWceg==}
-
   fsevents@2.3.3:
     resolution: {integrity: sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw==}
     engines: {node: ^8.16.0 || ^10.6.0 || >=11.0.0}
     os: [darwin]
-
-  gesto@1.19.4:
-    resolution: {integrity: sha512-hfr/0dWwh0Bnbb88s3QVJd1ZRJeOWcgHPPwmiH6NnafDYvhTsxg+SLYu+q/oPNh9JS3V+nlr6fNs8kvPAtcRDQ==}
 
   hast-util-from-html@2.0.3:
     resolution: {integrity: sha512-CUSRHXyKjzHov8yKsQjGOElXy/3EKpyX56ELnkHH34vDVw1N1XSQ1ZcAvTyAPtGqLTuKP/uxM+aLkSPqF/EtMw==}
@@ -1043,12 +1004,6 @@ packages:
 
   js-base64@3.8.0:
     resolution: {integrity: sha512-65kvbemyZhj+ExQt1PEFyBEjL5vAHysu1lJdW1AwhhChkO8ZBPizYk/m9GVrpbS2Je1hF+UYZ+6KywqtZV8mHw==}
-
-  keycode@2.2.1:
-    resolution: {integrity: sha512-Rdgz9Hl9Iv4QKi8b0OlCRQEzp4AgVxyCtz5S/+VIHezDmrDhkp2N2TqBWOLz0/gbeREXOOiI9/4b8BY9uw2vFg==}
-
-  keycon@1.4.0:
-    resolution: {integrity: sha512-p1NAIxiRMH3jYfTeXRs2uWbVJ1WpEjpi8ktzUyBJsX7/wn2qu2VRXktneBLNtKNxJmlUYxRi9gOJt1DuthXR7A==}
 
   kleur@4.1.5:
     resolution: {integrity: sha512-o+NO+8WrRiQEE4/7nwRJhN1HWpVmJm511pBHUxPLtp0BUISzlBplORYSmTclCnJvQq2tKu/sgl3xVpkc7ZWuQQ==}
@@ -1199,9 +1154,6 @@ packages:
   orderedmap@2.1.1:
     resolution: {integrity: sha512-TvAWxi0nDe1j/rtMcWcIj94+Ffe6n7zhow33h40SKxmsmozs6dz/e+EajymfoFcHd7sxNn8yHM8839uixMOV6g==}
 
-  overlap-area@1.1.0:
-    resolution: {integrity: sha512-3dlJgJCaVeXH0/eZjYVJvQiLVVrPO4U1ZGqlATtx6QGO3b5eNM6+JgUKa7oStBTdYuGTk7gVoABCW6Tp+dhRdw==}
-
   parse5@7.3.0:
     resolution: {integrity: sha512-IInvU7fabl34qmi9gY8XOVxhYyMyuH2xUNpb2q8/Y+7552KlejkRvqvD19nMoUW/uQGGbqNpA6Tufu5FL5BZgw==}
 
@@ -1248,8 +1200,8 @@ packages:
   prosemirror-keymap@1.2.3:
     resolution: {integrity: sha512-4HucRlpiLd1IPQQXNqeo81BGtkY8Ai5smHhKW9jjPKRc2wQIxksg7Hl1tTI2IfT2B/LgX6bfYvXxEpJl7aKYKw==}
 
-  prosemirror-model@1.25.11:
-    resolution: {integrity: sha512-QWg9RhnpLlogAmp3p96uEFrE5txQpFynd4vhBAELkwgOCWQs/X0yCzB3/hrHqiPwf91RG5KyWq6553zs9JqIOQ==}
+  prosemirror-model@1.25.13:
+    resolution: {integrity: sha512-MlDMWGjYXaYOeCiO17jcybntCOzPnN+97U0809ke2QsgPtxW3n5/sD6ZKyJONUgMw1iP93ohZTjeKjnRJ7L6kQ==}
 
   prosemirror-schema-list@1.5.1:
     resolution: {integrity: sha512-927lFx/uwyQaGwJxLWCZRkjXG0p48KpMj6ueoYiu4JX05GGuGcgzAy62dfiV8eFZftgyBUvLx76RsMe20fJl+Q==}
@@ -1257,11 +1209,11 @@ packages:
   prosemirror-state@1.4.4:
     resolution: {integrity: sha512-6jiYHH2CIGbCfnxdHbXZ12gySFY/fz/ulZE333G6bPqIZ4F+TXo9ifiR86nAHpWnfoNjOb3o5ESi7J8Uz1jXHw==}
 
-  prosemirror-transform@1.12.0:
-    resolution: {integrity: sha512-GxboyN4AMIsoHNtz5uf2r2Ru551i5hWeCMD6E2Ib4Eogqoub0NflniaBPVQ4MrGE5yZ8JV9tUHg9qcZTTrcN4w==}
+  prosemirror-transform@1.13.0:
+    resolution: {integrity: sha512-vWI7Z5+bhUhc7Ntx4zLAUKKUMTMBEFtDXLU33fiWqOcyq3TMZhB0TRtQwWVVJPf45rGAB6DRxc26EJa+PaGdAA==}
 
-  prosemirror-view@1.42.2:
-    resolution: {integrity: sha512-Pdg0l5kXm8aLDquFAnQFTCITg0q44sLqBlHlpsVLD9segdOao8TOfQdAhCrCXyVgPSRr6UDDROOIWA3bIrN9YQ==}
+  prosemirror-view@1.44.4:
+    resolution: {integrity: sha512-en23VTenVnc5O2Mes9akMWcwuzVBSP32RLqRVH9n/aHqiVuz1dkQdDBPuE+S20HLVe7C2n66rrCgFBoHzJ7fOg==}
 
   pvtsutils@1.3.6:
     resolution: {integrity: sha512-PLgQXQ6H2FWCaeRak8vvk1GW462lMxB5s3Jm673N82zI4vqtVUPuZdffdZbPDFRoU8kAhItWFtPCWiPpp4/EDg==}
@@ -1291,9 +1243,6 @@ packages:
   sade@1.8.1:
     resolution: {integrity: sha512-xal3CZX1Xlo/k4ApwCFrHVACi9fBqJ7V+mwhBsuf/1IOKbBy098Fex+Wa/5QMubw09pSZ/u8EY8PWgevJsXp1A==}
     engines: {node: '>=6'}
-
-  selecto@1.26.3:
-    resolution: {integrity: sha512-gZHgqMy5uyB6/2YDjv3Qqaf7bd2hTDOpPdxXlrez4R3/L0GiEWDCFaUfrflomgqdb3SxHF2IXY0Jw0EamZi7cw==}
 
   semver@7.8.5:
     resolution: {integrity: sha512-Y7/KDsb8LjooZpwaqGyulO6DQlksgCncchHGk+sZIY4SBvUocMBEFH5Ur1fI4dV+Jvl0w6cjvucaIi40puRioA==}
@@ -1575,10 +1524,6 @@ snapshots:
 
   '@babel/runtime@7.29.7': {}
 
-  '@cfcs/core@0.0.6':
-    dependencies:
-      '@egjs/component': 3.0.5
-
   '@cloudflare/containers@0.1.1': {}
 
   '@cloudflare/kv-asset-handler@0.5.0': {}
@@ -1610,19 +1555,17 @@ snapshots:
     dependencies:
       '@jridgewell/trace-mapping': 0.3.9
 
-  '@daybrush/utils@1.13.0': {}
-
-  '@delightstack/ai@1.2.1(svelte@5.57.3)':
+  '@delightstack/ai@1.3.0(svelte@5.57.3)':
     dependencies:
-      '@delightstack/database': 3.2.0(svelte@5.57.3)
-      '@delightstack/utilities': 1.4.0(svelte@5.57.3)
-      '@delightstack/websocket': 2.4.0(svelte@5.57.3)
+      '@delightstack/database': 3.2.5(svelte@5.57.3)
+      '@delightstack/utilities': 1.6.0(svelte@5.57.3)
+      '@delightstack/websocket': 2.5.0(svelte@5.57.3)
     optionalDependencies:
       svelte: 5.57.3
 
-  '@delightstack/auth@1.7.1(@sveltejs/kit@3.1.1(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)(typescript@6.0.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)':
+  '@delightstack/auth@1.8.0(@sveltejs/kit@3.1.1(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)(typescript@6.0.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)':
     dependencies:
-      '@delightstack/utilities': 1.4.0(svelte@5.57.3)
+      '@delightstack/utilities': 1.6.0(svelte@5.57.3)
       '@simplewebauthn/browser': 13.3.0
       '@simplewebauthn/server': 13.3.2
       argon2-wasm-edge: 1.0.23
@@ -1631,17 +1574,17 @@ snapshots:
       '@sveltejs/kit': 3.1.1(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)(typescript@6.0.3)(vite@8.3.7(esbuild@0.28.2))
       svelte: 5.57.3
 
-  '@delightstack/components@2.4.0(@delightstack/styles@1.4.0)(svelte@5.57.3)':
+  '@delightstack/components@2.9.0(@delightstack/styles@1.6.0)(svelte@5.57.3)':
     dependencies:
       '@delightstack/diff': 1.1.2
-      '@delightstack/styles': 1.4.0
-      '@delightstack/utilities': 1.4.0(svelte@5.57.3)
+      '@delightstack/styles': 1.6.0
+      '@delightstack/utilities': 1.6.0(svelte@5.57.3)
       svelte: 5.57.3
       thumbhash: 0.1.1
 
-  '@delightstack/database@3.2.0(svelte@5.57.3)':
+  '@delightstack/database@3.2.5(svelte@5.57.3)':
     dependencies:
-      '@delightstack/utilities': 1.4.0(svelte@5.57.3)
+      '@delightstack/utilities': 1.6.0(svelte@5.57.3)
       comlink: 4.4.2
       fast-equals: 6.0.2
     optionalDependencies:
@@ -1649,59 +1592,48 @@ snapshots:
 
   '@delightstack/diff@1.1.2': {}
 
-  '@delightstack/editor@2.2.0(@delightstack/components@2.4.0(@delightstack/styles@1.4.0)(svelte@5.57.3))(svelte@5.57.3)':
+  '@delightstack/editor@2.3.2(@delightstack/components@2.9.0(@delightstack/styles@1.6.0)(svelte@5.57.3))(svelte@5.57.3)':
     dependencies:
-      '@delightstack/components': 2.4.0(@delightstack/styles@1.4.0)(svelte@5.57.3)
-      '@delightstack/utilities': 1.4.0(svelte@5.57.3)
+      '@delightstack/components': 2.9.0(@delightstack/styles@1.6.0)(svelte@5.57.3)
+      '@delightstack/utilities': 1.6.0(svelte@5.57.3)
       prosemirror-commands: 1.7.2
       prosemirror-gapcursor: 1.4.1
       prosemirror-history: 1.5.0
       prosemirror-inputrules: 1.5.1
       prosemirror-keymap: 1.2.3
-      prosemirror-model: 1.25.11
+      prosemirror-model: 1.25.13
       prosemirror-schema-list: 1.5.1
       prosemirror-state: 1.4.4
-      prosemirror-transform: 1.12.0
-      prosemirror-view: 1.42.2
+      prosemirror-transform: 1.13.0
+      prosemirror-view: 1.44.4
     optionalDependencies:
       svelte: 5.57.3
 
-  '@delightstack/images@1.2.2(svelte@5.57.3)':
+  '@delightstack/images@1.2.8(svelte@5.57.3)':
     dependencies:
       '@cloudflare/containers': 0.1.1
-      '@delightstack/database': 3.2.0(svelte@5.57.3)
-      '@delightstack/utilities': 1.4.0(svelte@5.57.3)
+      '@delightstack/database': 3.2.5(svelte@5.57.3)
+      '@delightstack/utilities': 1.6.0(svelte@5.57.3)
       thumbhash: 0.1.1
     transitivePeerDependencies:
       - svelte
 
   '@delightstack/rate-limiter@1.1.0': {}
 
-  '@delightstack/styles@1.4.0': {}
+  '@delightstack/styles@1.6.0': {}
 
-  '@delightstack/utilities@1.4.0(svelte@5.57.3)':
+  '@delightstack/utilities@1.6.0(svelte@5.57.3)':
     dependencies:
-      '@shopify/draggable': 1.2.1
-      dequal: 2.0.3
       focus-trap: 7.8.0
-      selecto: 1.26.3
       svelte: 5.57.3
 
-  '@delightstack/websocket@2.4.0(svelte@5.57.3)':
+  '@delightstack/websocket@2.5.0(svelte@5.57.3)':
     dependencies:
-      '@delightstack/database': 3.2.0(svelte@5.57.3)
-      '@delightstack/utilities': 1.4.0(svelte@5.57.3)
+      '@delightstack/database': 3.2.5(svelte@5.57.3)
+      '@delightstack/utilities': 1.6.0(svelte@5.57.3)
       comlink: 4.4.2
     optionalDependencies:
       svelte: 5.57.3
-
-  '@egjs/children-differ@1.0.1':
-    dependencies:
-      '@egjs/list-differ': 1.0.1
-
-  '@egjs/component@3.0.5': {}
-
-  '@egjs/list-differ@1.0.1': {}
 
   '@emnapi/runtime@1.11.3':
     dependencies:
@@ -2085,21 +2017,6 @@ snapshots:
 
   '@rolldown/pluginutils@1.1.0': {}
 
-  '@scena/dragscroll@1.4.0':
-    dependencies:
-      '@daybrush/utils': 1.13.0
-      '@scena/event-emitter': 1.0.5
-
-  '@scena/event-emitter@1.0.5':
-    dependencies:
-      '@daybrush/utils': 1.13.0
-
-  '@scena/matrix@1.1.1':
-    dependencies:
-      '@daybrush/utils': 1.13.0
-
-  '@shopify/draggable@1.2.1': {}
-
   '@simplewebauthn/browser@13.3.0': {}
 
   '@simplewebauthn/server@13.3.2':
@@ -2233,15 +2150,6 @@ snapshots:
 
   core-js-pure@3.49.0: {}
 
-  css-styled@1.0.8:
-    dependencies:
-      '@daybrush/utils': 1.13.0
-
-  css-to-mat@1.1.1:
-    dependencies:
-      '@daybrush/utils': 1.13.0
-      '@scena/matrix': 1.1.1
-
   deepmerge@4.3.1: {}
 
   dequal@2.0.3: {}
@@ -2313,15 +2221,8 @@ snapshots:
     dependencies:
       tabbable: 6.5.0
 
-  framework-utils@1.1.0: {}
-
   fsevents@2.3.3:
     optional: true
-
-  gesto@1.19.4:
-    dependencies:
-      '@daybrush/utils': 1.13.0
-      '@scena/event-emitter': 1.0.5
 
   hast-util-from-html@2.0.3:
     dependencies:
@@ -2388,15 +2289,6 @@ snapshots:
       '@types/estree': 1.0.9
 
   js-base64@3.8.0: {}
-
-  keycode@2.2.1: {}
-
-  keycon@1.4.0:
-    dependencies:
-      '@cfcs/core': 0.0.6
-      '@daybrush/utils': 1.13.0
-      '@scena/event-emitter': 1.0.5
-      keycode: 2.2.1
 
   kleur@4.1.5: {}
 
@@ -2526,10 +2418,6 @@ snapshots:
 
   orderedmap@2.1.1: {}
 
-  overlap-area@1.1.0:
-    dependencies:
-      '@daybrush/utils': 1.13.0
-
   parse5@7.3.0:
     dependencies:
       entities: 6.0.1
@@ -2556,59 +2444,59 @@ snapshots:
 
   prosemirror-commands@1.7.2:
     dependencies:
-      prosemirror-model: 1.25.11
+      prosemirror-model: 1.25.13
       prosemirror-state: 1.4.4
-      prosemirror-transform: 1.12.0
+      prosemirror-transform: 1.13.0
 
   prosemirror-gapcursor@1.4.1:
     dependencies:
       prosemirror-keymap: 1.2.3
-      prosemirror-model: 1.25.11
+      prosemirror-model: 1.25.13
       prosemirror-state: 1.4.4
-      prosemirror-view: 1.42.2
+      prosemirror-view: 1.44.4
 
   prosemirror-history@1.5.0:
     dependencies:
       prosemirror-state: 1.4.4
-      prosemirror-transform: 1.12.0
-      prosemirror-view: 1.42.2
+      prosemirror-transform: 1.13.0
+      prosemirror-view: 1.44.4
       rope-sequence: 1.3.4
 
   prosemirror-inputrules@1.5.1:
     dependencies:
       prosemirror-state: 1.4.4
-      prosemirror-transform: 1.12.0
+      prosemirror-transform: 1.13.0
 
   prosemirror-keymap@1.2.3:
     dependencies:
       prosemirror-state: 1.4.4
       w3c-keyname: 2.2.8
 
-  prosemirror-model@1.25.11:
+  prosemirror-model@1.25.13:
     dependencies:
       orderedmap: 2.1.1
 
   prosemirror-schema-list@1.5.1:
     dependencies:
-      prosemirror-model: 1.25.11
+      prosemirror-model: 1.25.13
       prosemirror-state: 1.4.4
-      prosemirror-transform: 1.12.0
+      prosemirror-transform: 1.13.0
 
   prosemirror-state@1.4.4:
     dependencies:
-      prosemirror-model: 1.25.11
-      prosemirror-transform: 1.12.0
-      prosemirror-view: 1.42.2
+      prosemirror-model: 1.25.13
+      prosemirror-transform: 1.13.0
+      prosemirror-view: 1.44.4
 
-  prosemirror-transform@1.12.0:
+  prosemirror-transform@1.13.0:
     dependencies:
-      prosemirror-model: 1.25.11
+      prosemirror-model: 1.25.13
 
-  prosemirror-view@1.42.2:
+  prosemirror-view@1.44.4:
     dependencies:
-      prosemirror-model: 1.25.11
+      prosemirror-model: 1.25.13
       prosemirror-state: 1.4.4
-      prosemirror-transform: 1.12.0
+      prosemirror-transform: 1.13.0
 
   pvtsutils@1.3.6:
     dependencies:
@@ -2652,19 +2540,6 @@ snapshots:
   sade@1.8.1:
     dependencies:
       mri: 1.2.0
-
-  selecto@1.26.3:
-    dependencies:
-      '@daybrush/utils': 1.13.0
-      '@egjs/children-differ': 1.0.1
-      '@scena/dragscroll': 1.4.0
-      '@scena/event-emitter': 1.0.5
-      css-styled: 1.0.8
-      css-to-mat: 1.1.1
-      framework-utils: 1.1.0
-      gesto: 1.19.4
-      keycon: 1.4.0
-      overlap-area: 1.1.0
 
   semver@7.8.5: {}
 

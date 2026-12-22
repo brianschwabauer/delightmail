@@ -1860,7 +1860,7 @@
 		--_border-hover: transparent;
 		--_border-focus: transparent;
 		--_radius: 0;
-		--_height: 40px;
+		--_field-height: 40px;
 		--_bg: transparent;
 		--control-pad-x: 0px;
 		/* Same size as From and Subject — the field's own default was a step larger. */
