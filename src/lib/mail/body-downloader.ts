@@ -11,6 +11,7 @@
  */
 import type { MailDatabaseClient } from '#lib/clients.ts';
 import { bodyUrl } from './body-url';
+import { trimBodyCache } from './body-cache';
 import { resolvedScheme } from '#lib/theme.ts';
 
 /** Must match BODY_CACHE in service-worker.ts. */
@@ -25,6 +26,11 @@ const CONCURRENCY = 3;
 const IMAGE_WARM_MESSAGES = 150;
 /** A full pass is re-run this often to pick up anything that arrived meanwhile. */
 const REPASS_MS = 10 * 60 * 1000;
+
+/** Per running downloader (one per mailbox), the messages its last pass wants kept
+ *  on the device. Null until it has finished one: the shared cache is only trimmed
+ *  once every mailbox has said what it needs. */
+const kept = new Map<symbol, Set<string> | null>();
 
 interface ThreadDoc {
 	id: string | number;
@@ -53,6 +59,8 @@ export function startBodyDownloader(
 	const queued = new Set<string>();
 	let running = 0;
 	let timer: ReturnType<typeof setTimeout> | null = null;
+	const self = Symbol(org ?? 'personal');
+	kept.set(self, null);
 
 	const canWork = () =>
 		!stopped && navigator.onLine && document.visibilityState === 'visible' && !saveData();
@@ -131,11 +139,11 @@ export function startBodyDownloader(
 					(t): t is ThreadDoc =>
 						!!t && (t.last_message_at ?? 0) >= since && t.folder !== 'spam' && t.folder !== 'trash',
 				);
-			if (!threads?.length) return;
+			const keep = new Set<string>();
 			let warmed = 0;
 			// Messages for 50 conversations per query (thread_id takes a list).
-			for (let i = 0; i < threads.length && !stopped; i += 50) {
-				const ids = threads.slice(i, i + 50).map((t) => String(t.id));
+			for (let i = 0; i < (threads?.length ?? 0) && !stopped; i += 50) {
+				const ids = threads!.slice(i, i + 50).map((t) => String(t.id));
 				const res = (await db
 					.list('message', { where: { thread_id: { in: ids } }, limit: 1000 } as never)
 					.load()) as unknown as { hits?: Array<{ document?: MessageDoc }> };
@@ -145,7 +153,18 @@ export function startBodyDownloader(
 					// Newest first inside the batch too, so the conversation you are
 					// most likely to open next is ready first.
 					.sort((a, b) => (b.date ?? 0) - (a.date ?? 0));
-				for (const m of messages) enqueue(String(m.id), warmed++ < IMAGE_WARM_MESSAGES);
+				for (const m of messages) {
+					keep.add(String(m.id));
+					enqueue(String(m.id), warmed++ < IMAGE_WARM_MESSAGES);
+				}
+			}
+			if (stopped) return;
+			kept.set(self, db.synced ? keep : null);
+			const all = [...kept.values()];
+			// A mailbox still filling its index doesn't know what it has yet.
+			if (db.synced && all.every((ids) => ids !== null)) {
+				cache ??= await caches.open(CACHE_NAME);
+				await trimBodyCache(cache, new Set(all.flatMap((ids) => [...ids])));
 			}
 		} catch (err) {
 			console.warn('[bodies] background download pass failed', err);
@@ -173,6 +192,7 @@ export function startBodyDownloader(
 		add: (message_id) => enqueue(message_id, true, true),
 		stop: () => {
 			stopped = true;
+			kept.delete(self);
 			queue.length = 0;
 			if (timer) clearTimeout(timer);
 			if ('requestIdleCallback' in window) window.cancelIdleCallback(idle as number);
