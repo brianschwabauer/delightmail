@@ -148,14 +148,17 @@
 	}
 	.row {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: var(--space-3);
 	}
+	/* Narrow rows wrap the buttons below rather than run them into the address. */
 	.who {
-		flex: 1;
+		flex: 1 1 14rem;
 		display: flex;
 		flex-direction: column;
 		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 	.who small {
 		color: var(--color-text-disabled);

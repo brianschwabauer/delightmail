@@ -240,7 +240,7 @@
 		}
 	}
 	.builtin li { padding: var(--space-1) 0; }
-	.info { display: flex; flex-direction: column; min-width: 0; }
+	.info { display: flex; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
 	.samples { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.choices { display: flex; gap: var(--space-1); flex-shrink: 0; }
 	.empty { padding: var(--space-3) 0; }

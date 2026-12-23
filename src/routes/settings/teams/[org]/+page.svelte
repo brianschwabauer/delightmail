@@ -262,6 +262,17 @@
 			gap: var(--space-3);
 			padding: var(--space-2) 0;
 			border-bottom: 1px solid var(--color-border);
+			/* The role and Remove go under the person rather than over their name. */
+			@media (max-width: 767px) {
+				flex-wrap: wrap;
+				.who {
+					flex-basis: 14rem;
+				}
+				:global(.button-group) {
+					flex: 1 1 10rem;
+					width: auto;
+				}
+			}
 		}
 		.pending .who strong {
 			color: var(--color-text-disabled);
@@ -284,6 +295,7 @@
 		min-width: 0;
 		display: flex;
 		flex-direction: column;
+		overflow-wrap: anywhere;
 		small {
 			color: var(--color-text-disabled);
 		}

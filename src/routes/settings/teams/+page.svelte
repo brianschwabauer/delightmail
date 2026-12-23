@@ -73,6 +73,7 @@
 	.glyph {
 		display: grid;
 		place-items: center;
+		margin-right: var(--space-2);
 		color: var(--color-text-disabled);
 	}
 	.name {
