@@ -12,14 +12,14 @@ importers:
         specifier: ^1.3.0
         version: 1.3.0(svelte@5.57.3)
       '@delightstack/auth':
-        specifier: ^1.8.0
-        version: 1.8.0(@sveltejs/kit@3.1.1(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)(typescript@6.0.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)
+        specifier: ^1.8.1
+        version: 1.8.1(@sveltejs/kit@3.1.1(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)(typescript@6.0.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)
       '@delightstack/components':
         specifier: ^2.9.0
         version: 2.9.0(@delightstack/styles@1.6.0)(svelte@5.57.3)
       '@delightstack/database':
-        specifier: ^3.2.5
-        version: 3.2.5(svelte@5.57.3)
+        specifier: ^3.2.6
+        version: 3.2.6(svelte@5.57.3)
       '@delightstack/editor':
         specifier: ^2.3.2
         version: 2.3.2(@delightstack/components@2.9.0(@delightstack/styles@1.6.0)(svelte@5.57.3))(svelte@5.57.3)
@@ -165,8 +165,8 @@ packages:
       svelte:
         optional: true
 
-  '@delightstack/auth@1.8.0':
-    resolution: {integrity: sha512-LZJ/AuIXyYSc0Iw740EV54eeNDVQGGOLp7DuMEbW+2IrBEisX0z5xKctvVG+rQIeOwg5f1UIQ3QFtIJjXy8ZKw==}
+  '@delightstack/auth@1.8.1':
+    resolution: {integrity: sha512-fQCHXWjta9xqrwtMtwhrdjwjyIkQmQ/n89iQbzBjJKDVn2txEXezzkYyND0sCbPDZaG5couC0Th7lE7K8jx8Ww==}
     peerDependencies:
       '@sveltejs/kit': ^2.0.0
       svelte: ^5.36.0
@@ -193,8 +193,8 @@ packages:
       three:
         optional: true
 
-  '@delightstack/database@3.2.5':
-    resolution: {integrity: sha512-HRg5M4kBoRlhgmz3XJLleltyZMfRCyheZ+4VajocS0YupeaUA8vqn/62XOvcwv9v60weM9r7+32Z7NaM2HocIg==}
+  '@delightstack/database@3.2.6':
+    resolution: {integrity: sha512-2qcJhKStzrfWj0GEXPnZ3XPm5PNVXik4XAMREQbxGRRez0EDPUSicdK9TRH1oj3iQLhIARwBbLxUiQ99nIxslw==}
     peerDependencies:
       svelte: ^5.36.0
     peerDependenciesMeta:
@@ -1557,13 +1557,13 @@ snapshots:
 
   '@delightstack/ai@1.3.0(svelte@5.57.3)':
     dependencies:
-      '@delightstack/database': 3.2.5(svelte@5.57.3)
+      '@delightstack/database': 3.2.6(svelte@5.57.3)
       '@delightstack/utilities': 1.6.0(svelte@5.57.3)
       '@delightstack/websocket': 2.5.0(svelte@5.57.3)
     optionalDependencies:
       svelte: 5.57.3
 
-  '@delightstack/auth@1.8.0(@sveltejs/kit@3.1.1(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)(typescript@6.0.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)':
+  '@delightstack/auth@1.8.1(@sveltejs/kit@3.1.1(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)(typescript@6.0.3)(vite@8.3.7(esbuild@0.28.2)))(svelte@5.57.3)':
     dependencies:
       '@delightstack/utilities': 1.6.0(svelte@5.57.3)
       '@simplewebauthn/browser': 13.3.0
@@ -1582,7 +1582,7 @@ snapshots:
       svelte: 5.57.3
       thumbhash: 0.1.1
 
-  '@delightstack/database@3.2.5(svelte@5.57.3)':
+  '@delightstack/database@3.2.6(svelte@5.57.3)':
     dependencies:
       '@delightstack/utilities': 1.6.0(svelte@5.57.3)
       comlink: 4.4.2
@@ -1612,7 +1612,7 @@ snapshots:
   '@delightstack/images@1.2.8(svelte@5.57.3)':
     dependencies:
       '@cloudflare/containers': 0.1.1
-      '@delightstack/database': 3.2.5(svelte@5.57.3)
+      '@delightstack/database': 3.2.6(svelte@5.57.3)
       '@delightstack/utilities': 1.6.0(svelte@5.57.3)
       thumbhash: 0.1.1
     transitivePeerDependencies:
@@ -1629,7 +1629,7 @@ snapshots:
 
   '@delightstack/websocket@2.5.0(svelte@5.57.3)':
     dependencies:
-      '@delightstack/database': 3.2.5(svelte@5.57.3)
+      '@delightstack/database': 3.2.6(svelte@5.57.3)
       '@delightstack/utilities': 1.6.0(svelte@5.57.3)
       comlink: 4.4.2
     optionalDependencies:
