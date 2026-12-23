@@ -218,4 +218,27 @@ describe('DraftAutosaver', () => {
 		await saver.flush();
 		expect(calls).toBe(0);
 	});
+
+	it('writes nothing for a reply nobody typed in, and saves the first change', async () => {
+		let sig = 'quoted text';
+		let calls = 0;
+		const saver = new DraftAutosaver({
+			signature: () => sig,
+			hasContent: () => true,
+			save: async (id) => {
+				calls++;
+				return id ?? 'd';
+			},
+			remove: async () => {},
+		});
+		saver.markSaved(sig);
+		expect(saver.isSaved(sig)).toBe(true);
+		await saver.flush();
+		expect(calls).toBe(0);
+		sig = 'quoted text, and an answer';
+		expect(saver.isSaved(sig)).toBe(false);
+		await saver.flush();
+		expect(calls).toBe(1);
+		expect(saver.isSaved(sig)).toBe(true);
+	});
 });

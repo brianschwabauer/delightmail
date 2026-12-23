@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { tick, onMount, onDestroy, getContext } from "svelte";
+	import { tick, onMount, onDestroy, getContext, untrack } from "svelte";
 	import { armUndoSend, takeUndoSend } from "#lib/mail/undo-send.ts";
 	import { Editor as EditorClass, defaultBlocks } from "@delightstack/editor";
 	// The package's generated Editor.svelte.d.ts has an internal name collision
@@ -68,6 +68,9 @@
 		draft_org?: string;
 		/** Already-uploaded files to carry over (an undone send reopening). */
 		attachments?: Array<{ filename: string; size: number; mime_type: string; r2_key: string }>;
+		/** Holds writing the server doesn't have yet (its last save failed), so it
+		 *  is saved again even if nothing more is typed. */
+		unsaved?: boolean;
 	}
 
 	interface Props {
@@ -122,6 +125,8 @@
 		mime_type: string;
 		r2_key: string;
 		uploading: boolean;
+		/** The picked file itself, to upload again if From moves to another mailbox. */
+		file?: File;
 	}
 
 	// Every address the user can send as: their own and each team's. A message
@@ -360,11 +365,27 @@
 		return frozen_doc ?? editor.doc;
 	}
 	function currentSig(): string {
-		return JSON.stringify({ s: subject, t: to, c: cc, d: currentDoc() });
+		return JSON.stringify({
+			s: subject,
+			t: to,
+			c: showCc ? cc : [],
+			b: showBcc ? bcc : [],
+			a: attachments.map((a) => a.r2_key).filter(Boolean),
+			d: currentDoc(),
+		});
 	}
 	function hasContent(): boolean {
-		return !!(subject.trim() || to.length || docToText(currentDoc()).trim());
+		return !!(
+			subject.trim() ||
+			to.length ||
+			(showCc && cc.length) ||
+			(showBcc && bcc.length) ||
+			attachments.some((a) => a.r2_key) ||
+			docToText(currentDoc()).trim()
+		);
 	}
+	/** A tab that is closing only carries requests smaller than this. */
+	const MAX_KEEPALIVE_BYTES = 60 * 1024;
 
 	const saver = new DraftAutosaver(
 		{
@@ -378,28 +399,39 @@
 					void draftMailbox.fetch(`/api/drafts/${encodeURIComponent(id)}`, { method: "DELETE" });
 					id = undefined;
 				}
+				const body = JSON.stringify({
+					draft_id: id,
+					identity_id: fromIdentity.id,
+					to: toAddresses(to),
+					cc: showCc ? toAddresses(cc) : [],
+					bcc: showBcc ? toAddresses(bcc) : [],
+					subject,
+					doc: withQuoteDoc(currentDoc(), quote),
+					attachments: attachments
+						.filter((a) => a.r2_key.startsWith(`${mb.org_id}/`))
+						.map(({ filename, size, mime_type, r2_key }) => ({
+							filename,
+							size,
+							mime_type,
+							r2_key,
+						})),
+					// A reply's draft is saved into the conversation it answers
+					// (only within that conversation's mailbox).
+					...(answering && mb === replyMailbox
+						? {
+								thread_id: answering,
+								in_reply_to: init.in_reply_to,
+								references: init.references,
+							}
+						: {}),
+				});
 				const res = await mb.fetch("/api/drafts", {
 					method: "POST",
 					headers: { "content-type": "application/json" },
-					// keepalive lets the last save outlive a closing tab.
-					keepalive: final,
-					body: JSON.stringify({
-						draft_id: id,
-						identity_id: fromIdentity.id,
-						to: toAddresses(to),
-						cc: showCc ? toAddresses(cc) : [],
-						subject,
-						doc: withQuoteDoc(currentDoc(), quote),
-						// A reply's draft is saved into the conversation it answers
-						// (only within that conversation's mailbox).
-						...(answering && mb === replyMailbox
-							? {
-									thread_id: answering,
-									in_reply_to: init.in_reply_to,
-									references: init.references,
-								}
-							: {}),
-					}),
+					// keepalive lets the last save outlive a closing tab. The browser
+					// refuses it for a large body, which then goes as a normal request.
+					keepalive: final && new Blob([body]).size < MAX_KEEPALIVE_BYTES,
+					body,
 				});
 				if (!res.ok) throw new Error("draft save failed");
 				draftMailbox = mb;
@@ -440,9 +472,10 @@
 			const labelled_by = modal?.getAttribute("aria-labelledby");
 			if (labelled_by) modal?.querySelector("header h2")?.setAttribute("id", labelled_by);
 		}
-		// A draft reopened as it was saved isn't a change. Once the editor has
-		// settled its doc, that state counts as saved.
-		if (init.draft_id) {
+		// What a composer opens with isn't a change: a draft is on the server as it
+		// stands, and a reply you leave without typing shouldn't become one. Once
+		// the editor has settled its doc, that state counts as saved.
+		if (!init.unsaved) {
 			void tick().then(() => {
 				last_seen_sig = currentSig();
 				saver.markSaved(last_seen_sig);
@@ -549,6 +582,7 @@
 			attachments: attachments
 				.filter((a) => a.r2_key)
 				.map(({ filename, size, mime_type, r2_key }) => ({ filename, size, mime_type, r2_key })),
+			unsaved: !saver.isSaved(currentSig()),
 		};
 	}
 
@@ -570,6 +604,10 @@
 	 *  draft is saved first, so the dialog edits the same row. */
 	async function popOut(): Promise<void> {
 		if (!composer) return;
+		if (attachments.some((a) => a.uploading)) {
+			toast("Wait for attachments to finish uploading.");
+			return;
+		}
 		clearTimeout(idle_timer);
 		clearTimeout(max_wait_timer);
 		await saver.flush();
@@ -969,29 +1007,48 @@
 					mime_type: file.type || "application/octet-stream",
 					r2_key: "",
 					uploading: true,
+					file,
 				},
 			];
-			try {
-				const form = new FormData();
-				form.set("file", file);
-				const res = await fromMailbox.fetch("/api/attachments/upload", {
-					method: "POST",
-					body: form,
-				});
-				if (!res.ok) {
-					const b = (await res.json().catch(() => ({}))) as {
-						message?: string;
-					};
-					throw new Error(b.message || "Upload failed");
-				}
-				const j = (await res.json()) as { r2_key: string };
-				attachments = attachments.map((a) =>
-					a.id === id ? { ...a, r2_key: j.r2_key, uploading: false } : a,
-				);
-			} catch (e) {
-				attachments = attachments.filter((a) => a.id !== id);
-				toast((e as Error).message);
+			await upload(id, file, fromMailbox);
+		}
+	}
+	async function upload(id: string, file: File, mb: Mailbox): Promise<void> {
+		try {
+			const form = new FormData();
+			form.set("file", file);
+			const res = await mb.fetch("/api/attachments/upload", { method: "POST", body: form });
+			if (!res.ok) {
+				const b = (await res.json().catch(() => ({}))) as { message?: string };
+				throw new Error(b.message || "Upload failed");
 			}
+			const j = (await res.json()) as { r2_key: string };
+			attachments = attachments.map((a) =>
+				a.id === id ? { ...a, r2_key: j.r2_key, uploading: false } : a,
+			);
+		} catch (e) {
+			attachments = attachments.filter((a) => a.id !== id);
+			toast(`${file.name} wasn’t attached. ${(e as Error).message}`);
+		}
+	}
+	// A mailbox only sends files stored in it. When From moves to another
+	// mailbox's address, files picked here are uploaded again to that one. A file
+	// that came with a draft or a forward can't follow: say so now, not at Send.
+	$effect(() => {
+		const mb = identityMailbox.get(identityId);
+		if (mb) untrack(() => moveFiles(mb));
+	});
+	function moveFiles(mb: Mailbox): void {
+		const strays = attachments.filter((a) => a.r2_key && !a.r2_key.startsWith(`${mb.org_id}/`));
+		if (!strays.length) return;
+		const again = new Set(strays.filter((a) => a.file).map((a) => a.id));
+		attachments = attachments.map((a) =>
+			again.has(a.id) ? { ...a, r2_key: "", uploading: true } : a,
+		);
+		for (const a of strays) if (a.file) void upload(a.id, a.file, mb);
+		const stuck = strays.filter((a) => !a.file).map((a) => a.filename);
+		if (stuck.length) {
+			toast(`Attach ${stuck.join(", ")} again to send from ${fromIdentity?.email ?? mb.name}.`);
 		}
 	}
 	function onFilePicked(e: Event): void {

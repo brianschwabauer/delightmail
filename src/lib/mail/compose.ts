@@ -159,6 +159,7 @@ export function docToText(node: unknown): string {
 	const n = node as ProseNode | undefined;
 	if (!n) return '';
 	if (typeof n.text === 'string') return n.text;
+	if (n.type === 'hard_break') return '\n';
 	const inner = (n.content ?? []).map(docToText).join('');
 	return BLOCK_TYPES.has(n.type) ? `${inner}\n` : inner;
 }
@@ -166,13 +167,28 @@ export function docToText(node: unknown): string {
 /**
  * Append an identity's signature (below a `--` marker) to the compose doc at send
  * time, leaving what the user wrote untouched. It goes above the quoted history
- * when there is one, where a reply's signature belongs. Null signature is a no-op.
+ * or the forwarded message when there is one, where a signature belongs. Null
+ * signature is a no-op.
  */
 export function mergeSignatureDoc(editorDoc: unknown, signatureDoc: unknown): ProseNode {
 	const base = asDoc(editorDoc);
 	if (!signatureDoc) return base;
 	const sig = asDoc(signatureDoc);
 	const marker: ProseNode = { type: 'paragraph', content: [{ type: 'text', text: '-- ' }] };
+	const forward_at = (base.content ?? []).findIndex(isForwardMarker);
+	if (forward_at >= 0) {
+		const content = base.content!;
+		return {
+			type: 'doc',
+			content: [
+				...content.slice(0, forward_at),
+				marker,
+				...(sig.content ?? []),
+				{ type: 'paragraph' },
+				...content.slice(forward_at),
+			],
+		};
+	}
 	const { body, quote } = splitQuoteDoc(base);
 	return {
 		type: 'doc',
@@ -236,4 +252,47 @@ export function buildQuoteDoc(original: { from?: Address; date?: number; text?: 
 		type: 'doc',
 		content: [{ type: 'paragraph' }, { type: 'blockquote', content: [attribution, ...quotedParas] }],
 	};
+}
+
+/** What Gmail writes above a forwarded message, so other clients recognize it. */
+const FORWARD_MARKER = '---------- Forwarded message ---------';
+
+function isForwardMarker(node: ProseNode): boolean {
+	return node.type === 'paragraph' && docToText(node).trimStart().startsWith(FORWARD_MARKER);
+}
+
+function addressText(list: Address[] | undefined): string {
+	return (list ?? [])
+		.filter((a) => a.email)
+		.map((a) => (a.name ? `${a.name} <${a.email}>` : a.email))
+		.join(', ');
+}
+
+/**
+ * The doc a forward starts from: an empty paragraph to type into, the original's
+ * headers, then its whole body (`blocks`, see html-doc.ts).
+ */
+export function buildForwardDoc(
+	original: { from?: Address; to?: Address[]; cc?: Address[]; date?: number; subject?: string },
+	blocks: ProseNode[],
+): ProseNode {
+	const when = original.date
+		? new Date(original.date).toLocaleString('en-US', { dateStyle: 'full', timeStyle: 'short' })
+		: '';
+	const headers = [
+		FORWARD_MARKER,
+		`From: ${addressText(original.from ? [original.from] : [])}`,
+		`Date: ${when}`,
+		`Subject: ${original.subject ?? ''}`,
+		`To: ${addressText(original.to)}`,
+		...(original.cc?.length ? [`Cc: ${addressText(original.cc)}`] : []),
+	];
+	const header: ProseNode = {
+		type: 'paragraph',
+		content: headers.flatMap((text, i) => [
+			...(i > 0 ? [{ type: 'hard_break' }] : []),
+			{ type: 'text', text },
+		]),
+	};
+	return { type: 'doc', content: [{ type: 'paragraph' }, header, ...blocks] };
 }

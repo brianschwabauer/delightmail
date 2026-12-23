@@ -11,6 +11,7 @@ import {
 	buildQuoteDoc,
 	splitQuoteDoc,
 	withQuoteDoc,
+	buildForwardDoc,
 } from './compose';
 
 const para = (t: string) => ({ type: 'paragraph', content: [{ type: 'text', text: t }] });
@@ -206,5 +207,33 @@ describe('quoteText', () => {
 		expect(q).toContain('> line1');
 		expect(q).toContain('> line2');
 		expect(q).toContain('Sarah wrote:');
+	});
+});
+
+describe('buildForwardDoc', () => {
+	const doc = buildForwardDoc(
+		{
+			from: { name: 'Ann', email: 'ann@x.test' },
+			to: [{ email: 'me@x.test' }],
+			date: Date.UTC(2026, 0, 2),
+			subject: 'Plans',
+		},
+		[para('first'), para('last')],
+	);
+
+	it('names the original and keeps its whole body', () => {
+		const text = docToText(doc);
+		expect(text).toMatch(/Forwarded message/);
+		expect(text).toContain('From: Ann <ann@x.test>\n');
+		expect(text).toContain('Subject: Plans\nTo: me@x.test\n');
+		expect(text).not.toMatch(/Cc:/);
+		expect(text.trimEnd().endsWith('first\nlast')).toBe(true);
+	});
+
+	it('puts the signature above the forwarded message', () => {
+		const signed = mergeSignatureDoc(doc, { type: 'doc', content: [para('Sig')] });
+		const texts = (signed.content ?? []).map((n) => docToText(n).trim());
+		expect(texts.indexOf('Sig')).toBeLessThan(texts.findIndex((t) => t.includes('Forwarded')));
+		expect(texts.at(-1)).toBe('last');
 	});
 });
