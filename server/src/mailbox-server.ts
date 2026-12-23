@@ -11,11 +11,17 @@ import { DatabaseServer } from '@delightstack/database/worker';
 import type { DatabaseBroadcast } from '@delightstack/database';
 import type { WebsocketServer } from '@delightstack/websocket/worker';
 import { tables, type Thread, type Message, type Settings, type Address } from '../../src/lib/schema';
-import type { TeamActor, UndoneSend } from '../../src/lib/mailbox-rpc';
+import type {
+	DiscardedDraft,
+	MessageSearch,
+	StoredAttachment,
+	TeamActor,
+	UndoneSend,
+} from '../../src/lib/mailbox-rpc';
 import { claudeText, DRAFT_MODEL } from './claude';
 import { pushRecipients, teamMailTargets } from './team-push';
 import { ingestBatch, maintainContacts, type NormalizedMessage } from './ingest';
-import { applyThreadActionLocal } from './actions';
+import { applyThreadActionLocal, storedAttachments } from './actions';
 import {
 	runTriageJob,
 	decide,
@@ -710,13 +716,13 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 		},
 		_actor?: string,
 		member?: TeamActor,
-	): Promise<{ affected: string[] }> {
+	): Promise<{ affected: string[]; discarded: DiscardedDraft[]; deleted: string[] }> {
 		// In a team, reading is personal: it adds the member to read_by and leaves the
 		// shared unread count (and the provider's read flag) alone, or the first
 		// teammate to open a conversation would mark it read for everyone.
 		if (member && action.action === 'read') {
 			for (const id of action.thread_ids) this.#setRead(id, member.id, true);
-			return { affected: action.thread_ids };
+			return { affected: action.thread_ids, discarded: [], deleted: [] };
 		}
 
 		// Gather provider ids BEFORE the local mutation (delete_forever removes rows).
@@ -724,9 +730,9 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 		const byAccount = op === 'none' ? new Map() : this.#gmailIdsByAccount(action.thread_ids);
 		const folders_before = member ? this.#foldersOf(action.thread_ids) : null;
 
-		let affected: string[];
+		let result: ReturnType<typeof applyThreadActionLocal>;
 		try {
-			affected = applyThreadActionLocal(this, action);
+			result = applyThreadActionLocal(this, { ...action, member_id: member?.id });
 		} catch (err) {
 			// A bare TypeError from the local apply crosses RPC as an opaque 500 with
 			// no server trace — log the real stack before rethrowing.
@@ -736,6 +742,7 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 			);
 			throw err;
 		}
+		const { affected } = result;
 
 		// Fan out provider write-back to each owning SyncEngine. `move` carries the
 		// target folder so undo of archive/trash reaches Gmail.
@@ -758,7 +765,7 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 		if (member && folders_before) {
 			this.#recordTeamAction(action.action, affected, folders_before, member);
 		}
-		return { affected };
+		return result;
 	}
 
 	// -------------------------------------------------------------------------
@@ -1126,20 +1133,18 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 		// ("Alice at Example"); otherwise the address's own name.
 		const from_name = (member && this.#memberFromName(member.id, identity_id)) || identity.name;
 
-		// Store the rendered body in R2 (content-addressed on the message id).
+		// Store the rendered body in R2 (content-addressed on the message id). This
+		// is the copy that gets sent, so without it there is nothing to send: the
+		// request fails here, before any row exists, and the composer stays open.
 		const prefix = `${this.#orgName}/msg/${await sha40(rfc822)}`;
-		try {
-			await Promise.all([
-				this.#menv.R2.put(`${prefix}/body.html`, payload.html, {
-					httpMetadata: { contentType: 'text/html; charset=utf-8' },
-				}),
-				this.#menv.R2.put(`${prefix}/body.txt`, payload.text, {
-					httpMetadata: { contentType: 'text/plain; charset=utf-8' },
-				}),
-			]);
-		} catch (err) {
-			console.error('[MailboxServer] send body R2 write failed:', err);
-		}
+		await Promise.all([
+			this.#menv.R2.put(`${prefix}/body.html`, payload.html, {
+				httpMetadata: { contentType: 'text/html; charset=utf-8' },
+			}),
+			this.#menv.R2.put(`${prefix}/body.txt`, payload.text, {
+				httpMetadata: { contentType: 'text/plain; charset=utf-8' },
+			}),
+		]);
 
 		// Thread: join the existing one or create a new sent thread.
 		let thread_id = payload.thread_id;
@@ -1319,6 +1324,136 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 		this.update('message', message_id, { date: at } as never);
 		this.#refreshScheduledAt(String(msg.thread_id));
 		await this.scheduleJob('outbox', {}, at - now + (at === now ? 0 : 500));
+		return { ok: true };
+	}
+
+	/**
+	 * Conversations with a message matching every condition, newest first. The
+	 * search index covers words, not "this address in To" or a phrase in a
+	 * subject, so operator searches read the message rows themselves.
+	 */
+	async searchMessages(query: MessageSearch): Promise<{ thread_ids: string[] }> {
+		const where: string[] = [`COALESCE(is_draft, 0) = 0`];
+		const values: Array<string | number> = [];
+		const like = (text: string) => `%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+		const add = (sql: string, ...bound: Array<string | number>) => {
+			where.push(sql);
+			values.push(...bound);
+		};
+		// Cheap conditions first: SQLite only reads the long columns of a row
+		// that passed them.
+		if (query.after != null) add(`date >= ?`, query.after);
+		if (query.before != null) add(`date < ?`, query.before);
+		if (query.folder) add(`folder = ?`, query.folder);
+		if (query.unread) add(`COALESCE(is_read, 0) = 0`);
+		if (query.starred) add(`is_starred = 1`);
+		if (query.from) add(`from_text LIKE ? ESCAPE '\\'`, like(query.from));
+		if (query.subject) add(`subject LIKE ? ESCAPE '\\'`, like(query.subject));
+		if (query.to) {
+			// Named by table: json_tree() has a `json` column of its own.
+			const in_field = (field: 'to' | 'cc') =>
+				`EXISTS (SELECT 1 FROM json_tree(COALESCE(message."${field}", json_extract(message.json, '$.${field}'), '[]'))
+				 WHERE atom LIKE ? ESCAPE '\\')`;
+			add(`(${in_field('to')} OR ${in_field('cc')})`, like(query.to), like(query.to));
+		}
+		for (const word of (query.term ?? '').split(/\s+/).filter(Boolean).slice(0, 10)) {
+			add(
+				`(subject LIKE ? ESCAPE '\\' OR from_text LIKE ? ESCAPE '\\' OR text_excerpt LIKE ? ESCAPE '\\')`,
+				like(word),
+				like(word),
+				like(word),
+			);
+		}
+		const rows = this.exec(
+			`SELECT thread_id, MAX(date) AS newest FROM message
+			 WHERE ${where.join(' AND ')}
+			 GROUP BY thread_id ORDER BY newest DESC LIMIT 200`,
+			...values,
+		) as Array<{ thread_id: string }>;
+		return { thread_ids: rows.map((r) => String(r.thread_id)) };
+	}
+
+	/** Keep `thread.outbox_at` on the oldest send here that hasn't gone through (0 = none). */
+	#refreshOutboxAt(thread_id: string): void {
+		const rows = this.exec(
+			`SELECT MIN(date) AS at FROM message
+			 WHERE thread_id = ? AND COALESCE(is_draft, 0) = 0 AND COALESCE(send_error, '') != ''`,
+			thread_id,
+		) as Array<{ at: number | null }>;
+		const at = rows[0]?.at ?? 0;
+		try {
+			const t = this.get('thread', thread_id) as Thread;
+			if (((t.outbox_at as number | null | undefined) ?? 0) !== at) {
+				this.update('thread', thread_id, { outbox_at: at } as never);
+			}
+		} catch {
+			/* thread gone */
+		}
+	}
+
+	/**
+	 * A send attempt failed. While it's being retried the message stays 'sending'
+	 * with the reason beside it; `final` means nothing will try again by itself.
+	 * Either way it shows in the Outbox until it goes out or is taken back.
+	 */
+	#markSendTrouble(message_id: string, error: string, final: boolean): void {
+		let msg: Message;
+		try {
+			msg = this.get('message', message_id) as Message;
+		} catch {
+			return; // deleted since
+		}
+		const first = !msg.send_error;
+		this.update('message', message_id, {
+			send_status: final ? 'failed' : 'sending',
+			send_error: error.slice(0, 500) || 'Unknown error',
+		} as never);
+		this.#refreshOutboxAt(String(msg.thread_id));
+		// Clients speak up about the first failure and the last, not each retry.
+		if (first || final) {
+			this.broadcastMail({
+				event: 'send:status',
+				message_id,
+				status: final ? 'failed' : 'retrying',
+				error,
+			});
+		}
+	}
+
+	/**
+	 * Send a message that didn't go through again, now. The SyncEngine keeps a
+	 * record of what each message already reached, so asking twice (or while a
+	 * retry is still pending there) can't deliver it twice.
+	 */
+	async retrySend(message_id: string): Promise<{ ok: boolean }> {
+		let msg: Message;
+		try {
+			msg = this.get('message', message_id) as Message;
+		} catch {
+			return { ok: false };
+		}
+		if (msg.is_draft || !msg.send_error || msg.send_status === 'sent') return { ok: false };
+		const waiting = this.exec(
+			`SELECT id FROM outbox WHERE message_id = ? LIMIT 1`,
+			message_id,
+		) as Array<{ id: string }>;
+		if (waiting.length) {
+			this.update('outbox', waiting[0].id, { not_before: Date.now(), attempts: 0 } as never);
+		} else {
+			const identity = this.exec(
+				`SELECT id FROM identity WHERE email = ? ORDER BY account_id = ? DESC LIMIT 1`,
+				msg.identity_email ?? '',
+				msg.account_id,
+			) as Array<{ id: string }>;
+			if (!identity.length) return { ok: false };
+			this.create('outbox', {
+				message_id,
+				identity_id: String(identity[0].id),
+				not_before: Date.now(),
+			} as never);
+		}
+		this.update('message', message_id, { send_status: 'sending' } as never);
+		await this.scheduleJob('outbox', {}, 0);
 		return { ok: true };
 	}
 
@@ -1502,9 +1637,10 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 	async #flushOutbox(): Promise<void> {
 		const now = Date.now();
 		const rows = this.exec(
-			`SELECT id, message_id, identity_id FROM outbox WHERE not_before <= ? LIMIT 20`,
+			`SELECT id, message_id, identity_id, attempts FROM outbox WHERE not_before <= ? LIMIT 20`,
 			now,
-		) as Array<{ id: string; message_id: string; identity_id: string }>;
+		) as Array<{ id: string; message_id: string; identity_id: string; attempts: number }>;
+		let retry_in = 0;
 		for (const row of rows) {
 			let msg: Message;
 			try {
@@ -1513,7 +1649,19 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 				this.delete('outbox', row.id);
 				continue;
 			}
-			const identity = this.get('identity', row.identity_id) as { account_id: string };
+			let identity: { account_id: string };
+			try {
+				identity = this.get('identity', row.identity_id) as { account_id: string };
+			} catch {
+				if (msg.send_status === 'scheduled') this.#releaseScheduled(msg);
+				this.delete('outbox', row.id);
+				this.#markSendTrouble(
+					row.message_id,
+					'The address it was written from is no longer connected.',
+					true,
+				);
+				continue;
+			}
 			if (msg.send_status === 'scheduled') this.#releaseScheduled(msg);
 			else this.update('message', row.message_id, { send_status: 'sending' } as never);
 			this.broadcastMail({ event: 'send:status', message_id: row.message_id, status: 'sending' });
@@ -1560,9 +1708,26 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 				});
 				this.delete('outbox', row.id);
 			} catch (err) {
+				// The outbox row is the only record that this still has to go out, so
+				// it stays, and something has to come back for it.
 				console.error('[MailboxServer] outbox handoff failed:', err);
+				const attempts = (row.attempts ?? 0) + 1;
+				const message = err instanceof Error ? err.message : String(err);
+				const final = attempts >= MAX_JOB_ATTEMPTS;
+				if (final) this.delete('outbox', row.id);
+				else {
+					const wait = retryBackoffMs(attempts);
+					this.update('outbox', row.id, {
+						attempts,
+						last_error: message,
+						not_before: Date.now() + wait,
+					} as never);
+					retry_in = retry_in ? Math.min(retry_in, wait) : wait;
+				}
+				this.#markSendTrouble(row.message_id, message, final);
 			}
 		}
+		if (retry_in) await this.scheduleJob('outbox', {}, retry_in + 500);
 		// Scheduled sends can come due many at once (Monday 8:00): a full batch
 		// means more may be waiting.
 		if (rows.length === 20) await this.scheduleJob('outbox', {}, 1000);
@@ -1581,8 +1746,10 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 		identity_id: string;
 		to: { name?: string; email?: string }[];
 		cc?: { name?: string; email?: string }[];
+		bcc?: { name?: string; email?: string }[];
 		subject: string;
 		doc: string;
+		attachments?: StoredAttachment[];
 		thread_id?: string;
 		in_reply_to?: string;
 		references?: string[];
@@ -1617,6 +1784,7 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 					subject: input.subject,
 					to: input.to,
 					cc: input.cc,
+					bcc: input.bcc ?? [],
 					draft_doc: input.doc,
 					identity_email: identity.email,
 					from: { name: identity.name, email: identity.email },
@@ -1634,6 +1802,7 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 						last_message_at: now,
 					} as never);
 				}
+				this.#setDraftAttachments(String(input.draft_id), input.attachments);
 				this.#addDraftBy(thread_id, input.author);
 				return { draft_id: String(input.draft_id), thread_id };
 			}
@@ -1673,6 +1842,7 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 			from: { name: identity.name, email: identity.email },
 			to: input.to,
 			cc: input.cc,
+			bcc: input.bcc ?? [],
 			subject: input.subject,
 			draft_doc: input.doc,
 			date: now,
@@ -1682,8 +1852,32 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 			folder: 'drafts',
 			...(input.member ? { sent_by: { id: input.member.id, name: input.member.name } } : {}),
 		} as never) as Message;
+		this.#setDraftAttachments(String(msg.id), input.attachments);
 		this.#addDraftBy(thread_id, input.author);
 		return { draft_id: String(msg.id), thread_id };
+	}
+
+	/** Make a draft's stored files match the composer's list (undefined = unchanged). */
+	#setDraftAttachments(draft_id: string, attachments: StoredAttachment[] | undefined): void {
+		if (!attachments) return;
+		const rows = this.exec(
+			`SELECT id, r2_key FROM attachment WHERE message_id = ?`,
+			draft_id,
+		) as Array<{ id: string; r2_key: string | null }>;
+		const wanted = new Set(attachments.map((a) => a.r2_key));
+		const stored = new Set(rows.map((r) => r.r2_key));
+		for (const r of rows) if (!wanted.has(r.r2_key ?? '')) this.delete('attachment', r.id);
+		for (const a of attachments) {
+			if (stored.has(a.r2_key)) continue;
+			this.create('attachment', {
+				message_id: draft_id,
+				filename: a.filename,
+				mime_type: a.mime_type,
+				size_bytes: a.size,
+				r2_key: a.r2_key,
+			} as never);
+		}
+		this.update('message', draft_id, { attachment_count: attachments.length } as never);
 	}
 
 	/** Whether every message in the thread is a draft (a new message's own thread). */
@@ -1796,29 +1990,36 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 	/** Called by SyncEngine after a successful/failed transport send. */
 	async markSendResult(
 		message_id: string,
-		result: { ok: boolean; provider_ids?: Record<string, unknown>; error?: string },
+		result: {
+			ok: boolean;
+			provider_ids?: Record<string, unknown>;
+			error?: string;
+			/** Nothing will try again: the retries ran out, or trying again can't help. */
+			final?: boolean;
+		},
 	): Promise<void> {
+		if (!result.ok) {
+			this.#markSendTrouble(message_id, result.error ?? '', result.final ?? false);
+			return;
+		}
 		try {
+			const msg = this.get('message', message_id) as Message;
 			this.update('message', message_id, {
-				send_status: result.ok ? 'sent' : 'failed',
+				send_status: 'sent',
 				...(result.provider_ids ? { provider_ids: result.provider_ids } : {}),
+				...(msg.send_error ? { send_error: '' } : {}),
 			} as never);
+			if (msg.send_error) this.#refreshOutboxAt(String(msg.thread_id));
 		} catch {
 			/* ignore */
 		}
-		this.broadcastMail({
-			event: 'send:status',
-			message_id,
-			status: result.ok ? 'sent' : 'failed',
-			error: result.error,
-		});
+		this.broadcastMail({ event: 'send:status', message_id, status: 'sent' });
 	}
 
 	/**
-	 * Take a send back: a queued one inside its undo window, or a scheduled one
-	 * any time before it goes out. The message becomes a draft again; the reply
-	 * says what to reopen the composer with (bcc and attachments included, which
-	 * a draft row doesn't keep).
+	 * Take a send back: a queued one inside its undo window, a scheduled one any
+	 * time before it goes out, or one that failed for good. The message becomes a
+	 * draft again; the reply says what to reopen the composer with.
 	 */
 	async undoSend(
 		message_id: string,
@@ -1828,21 +2029,22 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 			`SELECT id, not_before FROM outbox WHERE message_id = ? LIMIT 1`,
 			message_id,
 		) as Array<{ id: string; not_before: number }>;
-		if (!rows.length) return { ok: false };
+		const msg = this.get('message', message_id) as Message;
+		const failed = msg.send_status === 'failed' && !msg.is_draft;
+		if (!rows.length && !failed) return { ok: false };
 		// Only honour undo while the message is still inside its undo window AND
 		// still queued. Once #flushOutbox has flipped it to 'sending' and handed it
 		// to the SyncEngine, the mail may already be on the wire — reverting the row
 		// then would show "unsent" while it actually goes out (send-after-undo race).
-		const msg = this.get('message', message_id) as Message;
 		const scheduled = msg.send_status === 'scheduled';
-		if (!scheduled && (rows[0].not_before <= Date.now() || msg.send_status !== 'queued')) {
+		if (
+			!scheduled &&
+			!failed &&
+			(rows[0].not_before <= Date.now() || msg.send_status !== 'queued')
+		) {
 			return { ok: false };
 		}
-		this.delete('outbox', rows[0].id);
-		const attachments = this.exec(
-			`SELECT filename, mime_type, size_bytes, r2_key FROM attachment WHERE message_id = ?`,
-			message_id,
-		) as Array<{ filename: string; mime_type: string; size_bytes: number; r2_key: string }>;
+		for (const row of rows) this.delete('outbox', row.id);
 		const reopen: UndoneSend = {
 			to: (msg.to as Address[] | undefined) ?? [],
 			cc: (msg.cc as Address[] | undefined) ?? [],
@@ -1852,23 +2054,18 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 			identity_email: (msg.identity_email as string | undefined) ?? undefined,
 			in_reply_to: (msg.in_reply_to as string | undefined) ?? undefined,
 			references: (msg.references as string[] | undefined) ?? [],
-			attachments: attachments
-				.filter((a) => a.r2_key)
-				.map((a) => ({
-					filename: a.filename,
-					mime_type: a.mime_type,
-					size: a.size_bytes,
-					r2_key: a.r2_key,
-				})),
+			attachments: storedAttachments(this, message_id),
 		};
 		try {
 			this.update('message', message_id, {
 				folder: 'drafts',
 				is_draft: true,
-				send_status: undefined,
+				send_status: null,
+				...(msg.send_error ? { send_error: '' } : {}),
 				...(scheduled ? { date: Date.now() } : {}),
 			} as never);
 			const thread_id = String(msg.thread_id);
+			if (failed) this.#refreshOutboxAt(thread_id);
 			if (scheduled) {
 				// It never counted as mail or moved the conversation: only a new
 				// message's own thread changes, from Scheduled to Drafts.
@@ -2295,9 +2492,10 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 	}
 
 	/**
-	 * Move every snoozed thread whose wake time has passed back to the inbox
-	 * (unread, so it actually resurfaces), then re-arm the alarm for the next
-	 * earliest wake. Scan-based and idempotent — a missed alarm just wakes late.
+	 * Move every snoozed thread whose wake time has passed back to the inbox the
+	 * way new mail arrives (unread, at the top, with a notification), then re-arm
+	 * the alarm for the next earliest wake. Scan-based and idempotent — a missed
+	 * alarm just wakes late.
 	 */
 	async #wakeSnoozedThreads(): Promise<void> {
 		const now = Date.now();
@@ -2307,12 +2505,35 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 			now,
 		) as Array<{ id: string }>;
 		if (due.length) {
+			const newest = new Map<string, Message>();
 			this.batch(() => {
 				for (const row of due) {
+					// Its newest received message turns unread; a conversation of only
+					// your own mail has none, and just comes back.
+					const latest = this.exec(
+						`SELECT id FROM message
+						 WHERE thread_id = ? AND COALESCE(is_outbound, 0) = 0 AND COALESCE(is_draft, 0) = 0
+						 ORDER BY date DESC LIMIT 1`,
+						row.id,
+					) as Array<{ id: string }>;
+					if (latest.length) {
+						newest.set(row.id, this.get('message', latest[0].id) as Message);
+						this.update('message', latest[0].id, { is_read: false } as never);
+					}
+					const unread = this.exec(
+						`SELECT COUNT(*) AS n FROM message
+						 WHERE thread_id = ? AND COALESCE(is_read, 0) = 0
+						   AND COALESCE(is_outbound, 0) = 0 AND COALESCE(is_draft, 0) = 0`,
+						row.id,
+					) as Array<{ n: number }>;
 					try {
 						this.update('thread', row.id, {
 							folder: 'inbox',
 							snoozed_until: 0,
+							unread_count: unread[0]?.n ?? 0,
+							last_message_at: now,
+							// In a team, unread is per member: it wakes up for everyone.
+							read_by: [],
 						} as never);
 					} catch {
 						/* thread deleted while snoozed */
@@ -2336,7 +2557,40 @@ export class MailboxServer extends DatabaseServer<typeof tables> {
 			const byAccount = this.#gmailIdsByAccount(due.map((r) => r.id));
 			for (const [account_id, gmail_ids] of byAccount) {
 				if (!gmail_ids.length) continue;
+				this.#recordPendingProviderOps(gmail_ids);
 				this.#enqueueProviderAction(account_id, { op: 'move', gmail_ids, folder: 'inbox' });
+				const unread_ids = gmail_ids.filter((id: string) =>
+					[...newest.values()].some((m) => m.provider_ids?.gmail_id === id),
+				);
+				if (unread_ids.length) {
+					this.#enqueueProviderAction(account_id, { op: 'unread', gmail_ids: unread_ids });
+				}
+			}
+			const team = this.#hasMemberDevices();
+			const { push_mode } = await this.ensureSettings();
+			if (this.#menv.VAPID_PUBLIC_KEY && (team || push_mode !== 'off')) {
+				for (const [thread_id, m] of newest) {
+					if (team) {
+						await this.#pushTeamMail([
+							{
+								folder: 'inbox',
+								thread_id,
+								from: { name: m.from?.name ?? undefined, email: m.from?.email ?? undefined },
+								subject: m.subject,
+							},
+						]);
+						continue;
+					}
+					await this.scheduleJob(
+						'push',
+						{
+							title: m.from?.name || m.from?.email || 'Back from snooze',
+							body: m.subject ?? '',
+							thread_id,
+						},
+						0,
+					);
+				}
 			}
 		}
 		await this.#armSnoozeAlarm();

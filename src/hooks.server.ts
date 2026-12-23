@@ -622,8 +622,15 @@ const websocketHandle = createWebsocketHandle({
 // two-way-sync mapping. Both are server-set. rfc822_message_id is intentionally
 // NOT stripped — it's a required field a client-side draft must supply, and a
 // forged value only affects that client's own per-account ingest dedupe (harmless).
-const MESSAGE_SERVER_FIELDS = ['body_keys', 'provider_ids', 'sent_by'];
-const THREAD_SERVER_FIELDS = ['assignee_id', 'read_by'];
+// Where a send stands is the outbox's to say: a retry trusts it.
+const MESSAGE_SERVER_FIELDS = [
+	'body_keys',
+	'provider_ids',
+	'sent_by',
+	'send_status',
+	'send_error',
+];
+const THREAD_SERVER_FIELDS = ['assignee_id', 'read_by', 'outbox_at'];
 const COMMENT_MAX = 10_000;
 
 /** The writable parts of a member_pref row, bounded. */

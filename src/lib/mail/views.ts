@@ -48,6 +48,13 @@ export function viewToQuery(
 				order: [{ field: 'scheduled_at', direction: 'ASC' }],
 				limit: 100,
 			};
+		case 'outbox':
+			// Every conversation with a send that hasn't gone through. Oldest first.
+			return {
+				where: { outbox_at: { gt: 0 }, ...account },
+				order: [{ field: 'outbox_at', direction: 'ASC' }],
+				limit: 100,
+			};
 		case 'sent':
 			return { ...base, where: { ...folderIs('sent'), ...account } };
 		case 'drafts':
@@ -101,6 +108,7 @@ export function viewTitle(view: string): string {
 		starred: 'Starred',
 		snoozed: 'Snoozed',
 		scheduled: 'Scheduled',
+		outbox: 'Outbox',
 		sent: 'Sent',
 		drafts: 'Drafts',
 		archive: 'Archive',

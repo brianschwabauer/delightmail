@@ -30,11 +30,54 @@ export interface ThreadAction {
 		| 'unstar'
 		| 'move'
 		| 'label'
-		| 'snooze';
+		| 'snooze'
+		| 'discard';
 	folder?: string;
 	label_id?: string;
 	/** Epoch-ms wake time for `snooze`. */
 	snooze_until?: number;
+}
+
+/** What an operator search asks for. A message has to match all of it. */
+export interface MessageSearch {
+	/** Words that must all appear in the subject, sender or text. */
+	term?: string;
+	from?: string;
+	/** Matches To and Cc. */
+	to?: string;
+	subject?: string;
+	/** Epoch ms: at or after. */
+	after?: number;
+	/** Epoch ms: earlier than. */
+	before?: number;
+	folder?: string;
+	unread?: boolean;
+	starred?: boolean;
+}
+
+/** A file on a draft or a send, already uploaded to R2. */
+export interface StoredAttachment {
+	filename: string;
+	mime_type: string;
+	size: number;
+	r2_key: string;
+}
+
+/** A draft an action threw away: what `/api/drafts` needs to save it again. */
+export interface DiscardedDraft {
+	thread_id: string;
+	identity_id: string;
+	to: Address[];
+	cc: Address[];
+	bcc: Address[];
+	subject: string;
+	/** The editor doc (parsed). */
+	doc: unknown;
+	in_reply_to?: string;
+	references: string[];
+	attachments: StoredAttachment[];
+	/** It was a scheduled send. It comes back as a draft, not on its schedule. */
+	scheduled: boolean;
 }
 
 /** A send taken back: what to reopen the composer with. */
@@ -48,7 +91,7 @@ export interface UndoneSend {
 	identity_email?: string;
 	in_reply_to?: string;
 	references: string[];
-	attachments: Array<{ filename: string; mime_type: string; size: number; r2_key: string }>;
+	attachments: StoredAttachment[];
 }
 
 /**
@@ -119,7 +162,9 @@ export interface MailboxRpc {
 		action: ThreadAction,
 		actor?: string,
 		member?: TeamActor,
-	): Promise<{ affected: string[] }>;
+	): Promise<{ affected: string[]; discarded: DiscardedDraft[]; deleted: string[] }>;
+	/** Conversations with a message matching every condition, newest first. */
+	searchMessages(query: MessageSearch): Promise<{ thread_ids: string[] }>;
 	/** Draft a reply to a conversation with Claude (plain text). */
 	draftReply(input: {
 		thread_id: string;
@@ -148,6 +193,8 @@ export interface MailboxRpc {
 	undoSend(message_id: string, author?: TeamActor): Promise<{ ok: boolean; reopen?: UndoneSend }>;
 	/** Move a scheduled send to `send_at` (now or earlier sends it right away). */
 	rescheduleSend(message_id: string, send_at: number): Promise<{ ok: boolean }>;
+	/** Send a message that failed (or is waiting to be retried) again, now. */
+	retrySend(message_id: string): Promise<{ ok: boolean }>;
 	/** Create or update an autosaved draft. A reply draft (`thread_id`) is saved
 	 *  into the conversation it answers; anything else gets a thread of its own. */
 	saveDraft(input: {
@@ -155,8 +202,11 @@ export interface MailboxRpc {
 		identity_id: string;
 		to: Address[];
 		cc?: Address[];
+		bcc?: Address[];
 		subject: string;
 		doc: string;
+		/** The draft's whole attachment list; left out, it keeps the ones it has. */
+		attachments?: StoredAttachment[];
 		thread_id?: string;
 		in_reply_to?: string;
 		references?: string[];

@@ -10,6 +10,8 @@ import {
 	type Folder,
 } from '../../src/lib/mail/actions';
 import type { DbLike } from './ingest';
+import type { Address, Message } from '../../src/lib/schema';
+import type { DiscardedDraft, StoredAttachment } from '../../src/lib/mailbox-rpc';
 
 export interface ThreadActionRequest {
 	thread_ids: string[];
@@ -17,6 +19,16 @@ export interface ThreadActionRequest {
 	folder?: string;
 	label_id?: string;
 	snooze_until?: number;
+	/** In a team, whose drafts a `discard` may throw away. */
+	member_id?: string;
+}
+
+export interface ThreadActionResult {
+	affected: string[];
+	/** Drafts and scheduled sends thrown away on the way, so undo can restore them. */
+	discarded: DiscardedDraft[];
+	/** Threads that were nothing but drafts, and were deleted with them. */
+	deleted: string[];
 }
 
 /** One create/update/delete for the DO's declarative transaction API. */
@@ -28,8 +40,52 @@ type TxOp =
 // thread boundary keeps each thread's changes atomic.
 const MAX_OPS_PER_TRANSACTION = 1000;
 
-export function applyThreadActionLocal(db: DbLike, req: ThreadActionRequest): string[] {
+/** The files stored with a message. */
+export function storedAttachments(db: DbLike, message_id: string): StoredAttachment[] {
+	const rows = db.exec(
+		`SELECT filename, mime_type, size_bytes, r2_key FROM attachment WHERE message_id = ?`,
+		message_id,
+	) as Array<{ filename: string; mime_type: string; size_bytes: number; r2_key: string | null }>;
+	return rows.flatMap((a) =>
+		a.r2_key
+			? [{ filename: a.filename, mime_type: a.mime_type, size: a.size_bytes, r2_key: a.r2_key }]
+			: [],
+	);
+}
+
+/** Everything needed to save a draft again after it's deleted. */
+function snapshotDraft(db: DbLike, message_id: string): DiscardedDraft | null {
+	const msg = db.get('message', message_id) as unknown as Message;
+	const identity = db.exec(
+		`SELECT id FROM identity WHERE email = ? LIMIT 1`,
+		msg.identity_email ?? '',
+	) as Array<{ id: string }>;
+	if (!identity.length) return null;
+	let doc: unknown = {};
+	try {
+		doc = JSON.parse(msg.draft_doc || '{}');
+	} catch {
+		/* an unreadable doc restores as an empty one */
+	}
+	return {
+		thread_id: String(msg.thread_id),
+		identity_id: String(identity[0].id),
+		to: (msg.to as Address[] | null) ?? [],
+		cc: (msg.cc as Address[] | null) ?? [],
+		bcc: (msg.bcc as Address[] | null) ?? [],
+		subject: msg.subject ?? '',
+		doc,
+		in_reply_to: msg.in_reply_to || undefined,
+		references: msg.references ?? [],
+		attachments: storedAttachments(db, message_id),
+		scheduled: !msg.is_draft,
+	};
+}
+
+export function applyThreadActionLocal(db: DbLike, req: ThreadActionRequest): ThreadActionResult {
 	const affected: string[] = [];
+	const discarded: DiscardedDraft[] = [];
+	const deleted: string[] = [];
 	const action = req.action as ThreadActionName;
 
 	// Every write goes through the declarative transaction API — NEVER raw SQL.
@@ -72,6 +128,34 @@ export function applyThreadActionLocal(db: DbLike, req: ThreadActionRequest): st
 			`SELECT id, COALESCE(is_draft, 0) AS is_draft, send_status FROM message WHERE thread_id = ?`,
 			thread_id,
 		) as Array<{ id: string; is_draft: number; send_status: string | null }>;
+
+		// Throwing a draft away leaves the conversation it answers alone.
+		if (action === 'discard') {
+			const drafts = rows.filter((r) => {
+				if (!r.is_draft) return false;
+				if (!req.member_id) return true;
+				const author = (db.get('message', r.id) as unknown as Message).sent_by?.id;
+				return !author || author === req.member_id;
+			});
+			if (!drafts.length) continue;
+			for (const { id } of drafts) {
+				const draft = snapshotDraft(db, id);
+				if (draft) discarded.push(draft);
+				ops.push({ delete: { type: 'message', id } });
+			}
+			if (drafts.length === rows.length) {
+				ops.push({ delete: { type: 'thread', id: thread_id } });
+				deleted.push(thread_id);
+			} else {
+				const draft_by = ((thread.draft_by as string[] | null) ?? []).filter(
+					(id) => !!req.member_id && id !== req.member_id,
+				);
+				ops.push({ update: { type: 'thread', id: thread_id, data: { draft_by } } });
+			}
+			if (ops.length >= MAX_OPS_PER_TRANSACTION) flush();
+			affected.push(thread_id);
+			continue;
+		}
 		const message_ids = rows.map((r) => r.id);
 		// Unsent drafts and scheduled sends are local only: no provider copy to
 		// move, and folder/flag changes mean nothing to them. Trashing (or
@@ -84,7 +168,16 @@ export function applyThreadActionLocal(db: DbLike, req: ThreadActionRequest): st
 		const mail_ids = rows.filter((r) => !unsent(r)).map((r) => r.id);
 		const had_scheduled = rows.some((r) => !r.is_draft && r.send_status === 'scheduled');
 		const discards = patch.folder === 'trash' || patch.folder === 'spam';
-		if (discards && draft_ids.length && !mail_ids.length) patch.hard_delete = true;
+		if (discards) {
+			for (const id of draft_ids) {
+				const draft = snapshotDraft(db, id);
+				if (draft) discarded.push(draft);
+			}
+		}
+		if (discards && draft_ids.length && !mail_ids.length) {
+			patch.hard_delete = true;
+			deleted.push(thread_id);
+		}
 
 		if (patch.hard_delete) {
 			// Delete-forever hard-deletes locally after moving to trash on the
@@ -140,5 +233,5 @@ export function applyThreadActionLocal(db: DbLike, req: ThreadActionRequest): st
 	}
 
 	flush();
-	return affected;
+	return { affected, discarded, deleted };
 }

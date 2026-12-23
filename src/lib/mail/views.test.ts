@@ -33,6 +33,12 @@ describe('viewToQuery', () => {
 		expect(q.order).toEqual([{ field: 'scheduled_at', direction: 'ASC' }]);
 	});
 
+	it('lists conversations with a send that has not gone through', () => {
+		const q = viewToQuery('outbox');
+		expect(q.where).toEqual({ outbox_at: { gt: 0 } });
+		expect(q.order).toEqual([{ field: 'outbox_at', direction: 'ASC' }]);
+	});
+
 	it('lists the signed-in member’s drafts wherever they live', () => {
 		expect(viewToQuery('drafts', { me: 'u1' }).where).toEqual({ draft_by: 'u1' });
 	});

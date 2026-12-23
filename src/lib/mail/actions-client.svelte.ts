@@ -5,30 +5,49 @@
  * and are reversible via the undo stack (Ctrl+z).
  *
  * Optimism model:
- * - Folder MOVES (archive/trash/spam/move) relocate the thread IN THE LOCAL
- *   MIRROR immediately (`db.update` reindexes it), so it leaves its old folder
- *   AND shows up in the new one without waiting on the websocket round-trip —
- *   which the old "just hide it" overlay never did, so an archived mail was
- *   missing from the Archive folder until a full reload.
+ * - Every change goes into an OVERLAY first, so the list the page shows is right
+ *   in the same tick as the keypress. Nothing waits for the server.
+ * - Folder MOVES (archive/trash/spam/move/snooze) also relocate the thread in the
+ *   LOCAL MIRROR, so it shows up in its new folder without the websocket
+ *   round-trip. That write is async, which is why the overlay carries it first.
  * - Hard delete HIDES the thread (a `removed` set) until the delete broadcast
  *   lands (the row is gone server-side, so there's nothing to reindex to).
- * - Flag actions (star/unstar/read/unread) apply a local `patch` overlay.
- * Overlays clear once the server broadcast reconciles the mirror (or after a
- * short fallback timeout), so the two never disagree for long.
+ * Overlays clear a moment after the mirror has caught up, so the two never
+ * disagree for long.
  */
 import { getContext, setContext } from 'svelte';
 import { toast } from '@delightstack/components';
 import type { Thread } from '#lib/schema.ts';
+import type { DiscardedDraft } from '#lib/mailbox-rpc.ts';
 import type { Mailboxes } from './mailboxes.svelte';
-import { computeThreadPatch, type ThreadActionName, type ThreadStateForAction } from './actions';
+import {
+	actionLabel,
+	computeThreadPatch,
+	undoSteps,
+	type ThreadActionName,
+	type ThreadPatch,
+	type ThreadStateForAction,
+} from './actions';
 import { playTick } from './sound';
 
 const OVERLAY_TTL = 4000;
 
 interface UndoEntry {
-	thread_ids: string[];
-	label: string;
-	restore: () => Promise<void>;
+	/** Puts it back, and says so (what came back may not be all that was lost). */
+	restore: () => Promise<string>;
+}
+
+interface PostOptions {
+	folder?: string;
+	label_id?: string;
+	snooze_until?: number;
+}
+
+/** What the server threw away to carry an action out, so undo can put it back. */
+interface PostResult {
+	discarded: DiscardedDraft[];
+	/** Threads that were nothing but drafts, and went with them. */
+	deleted: string[];
 }
 
 const EXIT_MS = 160;
@@ -36,6 +55,10 @@ const EXIT_MS = 160;
 export class ActionManager {
 	#removed = $state<Set<string>>(new Set());
 	#patches = $state<Map<string, Partial<Thread>>>(new Map());
+	/** Which overlay last wrote each thread's field, so an older one clearing
+	 *  can't take a newer one's change with it. Keyed `<thread id>:<field>`. */
+	#owners = new Map<string, number>();
+	#next_overlay = 1;
 	/** Rows playing their exit animation — still rendered, sliding out. */
 	#leaving = $state<Set<string>>(new Set());
 	#undoStack: UndoEntry[] = [];
@@ -57,32 +80,33 @@ export class ActionManager {
 	}
 
 	/** Apply an action to one or more threads with instant optimistic feedback.
+	 *  Returns once the change is on screen: without `animate` that is before the
+	 *  first await, so the caller can read the updated list straight away. The
+	 *  server call settles on its own, and rolls the change back if it fails.
 	 *  `animate` plays the row exit slide (swipe gestures only — keyboard and
 	 *  toolbar actions remove the row instantly so the next thread appears fast). */
 	async apply(
 		threads: Thread[],
 		action: ThreadActionName,
-		opts: { folder?: string; label_id?: string; snooze_until?: number; animate?: boolean } = {},
+		opts: PostOptions & { animate?: boolean } = {},
 	): Promise<void> {
 		if (!threads.length) return;
 		const ids = threads.map((t) => String(t.id));
 
 		// Snapshot previous state for undo / rollback.
-		const prev = new Map(threads.map((t) => [String(t.id), snapshot(t)]));
+		const before = new Map(threads.map((t) => [String(t.id), snapshot(t)]));
 
-		const patch = computeThreadPatch(action, stateOf(threads[0]), {
-			folder: opts.folder as never,
-			label_id: opts.label_id,
-		});
-
-		// A folder MOVE (archive/trash/spam/move) relocates the thread; a hard
-		// delete removes it; everything else is a flag toggle. Read vs unread carry
-		// a folder in the patch but must stay put, so exclude them explicitly.
-		const movesFolder =
-			patch.folder !== undefined &&
-			!patch.hard_delete &&
-			patch.provider_op !== 'read' &&
-			patch.provider_op !== 'unread';
+		const { animate, ...post_opts } = opts;
+		const patches = new Map(
+			threads.map((t) => [
+				String(t.id),
+				computeThreadPatch(action, stateOf(t), {
+					folder: opts.folder as never,
+					label_id: opts.label_id,
+					snooze_until: opts.snooze_until,
+				}),
+			]),
+		);
 
 		// Opt-in tactile tick, exactly at the keypress (Settings › Appearance).
 		if (action === 'archive' || action === 'trash') {
@@ -91,56 +115,108 @@ export class ActionManager {
 
 		// Fire the authoritative call immediately (provider write-back +
 		// per-message fields) — the exit animation must never delay it.
-		const { animate, ...postOpts } = opts;
-		const posted = this.#post(ids, action, postOpts).then(
-			() => null,
-			(err: Error) => err,
+		const posted = this.#post(ids, action, post_opts);
+
+		if (animate && MOVES.has(action)) await this.#exit(ids);
+
+		const changes = new Map(ids.map((id) => [id, localFields(patches.get(id)!)]));
+		// A discarded draft leaves the Drafts view; its conversation stays put.
+		if (action === 'discard') for (const id of ids) changes.set(id, { draft_by: [] });
+		// The same fields as they were, for undo and rollback.
+		const previous = new Map(
+			ids.map((id) => {
+				const was = before.get(id)!;
+				const fields = Object.keys(changes.get(id)!) as Array<keyof Snapshot>;
+				return [id, Object.fromEntries(fields.map((f) => [f, was[f]])) as Partial<Thread>];
+			}),
 		);
 
-		// Optimistic local update. A swiped row plays a short exit (the gesture
-		// already set it in motion); keyboard/toolbar actions remove instantly.
-		if (patch.hard_delete) {
-			if (animate) await this.#exit(ids);
-			this.#hide(ids);
-		} else if (movesFolder) {
-			if (animate) await this.#exit(ids);
-			this.#moveLocal(ids, patch.folder as string);
-		} else {
-			this.#patchFlags(ids, patch);
+		let overlay = 0;
+		if (action === 'delete') this.#hide(ids);
+		else {
+			overlay = this.#overlay(changes);
+			if (MOVES.has(action)) this.#moveLocal(changes);
 		}
 
-		const err = await posted;
-		if (err) {
-			// Roll back the optimistic change — and register NO undo entry, so a
-			// later `z` can't fire an inverse action for something that never happened.
-			if (patch.hard_delete) this.#unhide(ids);
-			else if (movesFolder) for (const [id, s] of prev) this.#moveLocal([id], s.folder);
-			else this.#clearPatch(ids);
-			toast(`Couldn't ${action}: ${(err as Error).message}`);
-			return;
-		}
-
-		// Register undo only after the action actually succeeded, and show
-		// the undo toast the plan requires where undo is possible. The toast's Undo
-		// button reverses THIS entry (not whatever is on top of the stack) — it's
-		// the only undo affordance on touch, where `Ctrl+z` doesn’t exist.
-		if (isUndoable(action)) {
-			const restore = async () => {
-				if (movesFolder) for (const [id, s] of prev) this.#moveLocal([id], s.folder);
-				else this.#clearPatch(ids);
-				await this.#post(ids, inverseAction(action), { folder: prev.get(ids[0])?.folder });
+		// Undo is offered at once and waits for the action itself to land, so a
+		// quick Ctrl+z reverses this action and not the one before it.
+		let entry: UndoEntry | null = null;
+		let toast_id = '';
+		if (action !== 'delete') {
+			entry = {
+				restore: async () =>
+					this.#restore(before, previous, action, opts.folder, await posted),
 			};
-			const entry: UndoEntry = { thread_ids: ids, label: undoLabel(action, ids.length), restore };
 			this.#pushUndo(entry);
-			toast(capitalize(undoLabel(action, ids.length)), {
-				action: { label: 'Undo', onclick: () => void this.#undoEntry(entry) },
+			// The toast's Undo button reverses THIS entry (not whatever is on top of
+			// the stack) — it's the only undo affordance on touch.
+			const undo = entry;
+			toast_id = toast(actionLabel(action, ids.length, opts.folder), {
+				action: { label: 'Undo', onclick: () => void this.#undoEntry(undo) },
 			});
 		}
 
-		// Folder moves are already real in the mirror (nothing to clear). Flag
-		// overlays + the delete hide are dropped once the broadcast reconciles.
-		if (patch.hard_delete) setTimeout(() => this.#unhide(ids), OVERLAY_TTL);
-		else if (!movesFolder) setTimeout(() => this.#clearPatch(ids), OVERLAY_TTL);
+		void posted.then(
+			() => {
+				if (action === 'delete') setTimeout(() => this.#unhide(ids), OVERLAY_TTL);
+				else setTimeout(() => this.#clearOverlay(ids, overlay), OVERLAY_TTL);
+			},
+			(err: Error) => {
+				if (action === 'delete') this.#unhide(ids);
+				else {
+					this.#clearOverlay(ids, overlay);
+					if (MOVES.has(action)) this.#moveLocal(previous);
+				}
+				// Nothing happened, so there is nothing to undo.
+				const i = entry ? this.#undoStack.indexOf(entry) : -1;
+				if (i >= 0) this.#undoStack.splice(i, 1);
+				// In place of the toast that said it was done, and its Undo.
+				if (toast_id) toast.dismiss(toast_id);
+				toast(`That didn't go through (${err.message}). Nothing was changed.`);
+			},
+		);
+	}
+
+	/** Put threads back the way they were before `action`. */
+	async #restore(
+		before: Map<string, Snapshot>,
+		previous: Map<string, Partial<Thread>>,
+		action: ThreadActionName,
+		folder: string | undefined,
+		result: PostResult,
+	): Promise<string> {
+		const gone = new Set(result.deleted);
+		const kept = new Map([...before].filter(([id]) => !gone.has(id)));
+		const fields = new Map([...previous].filter(([id]) => !gone.has(id)));
+		const ids = [...kept.keys()];
+		const overlay = this.#overlay(fields);
+		if (MOVES.has(action)) this.#moveLocal(fields);
+		try {
+			for (const step of undoSteps(action, kept, folder, Date.now())) {
+				await this.#post(step.thread_ids, step.action, {
+					folder: step.folder,
+					snooze_until: step.snooze_until,
+				});
+			}
+			for (const draft of result.discarded) await this.#restoreDraft(draft);
+		} finally {
+			setTimeout(() => this.#clearOverlay(ids, overlay), OVERLAY_TTL);
+		}
+		return result.discarded.some((d) => d.scheduled)
+			? 'Undone. The scheduled message is a draft now, and won’t send by itself.'
+			: 'Undone';
+	}
+
+	/** Save a discarded draft again: in its conversation, or on its own. */
+	async #restoreDraft(draft: DiscardedDraft): Promise<void> {
+		const { scheduled: _scheduled, ...body } = draft;
+		const mailbox = this.#mailboxes.forThread(draft.thread_id);
+		const res = await mailbox.fetch('/api/drafts', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify(body),
+		});
+		if (!res.ok) throw new Error(`the draft couldn't be saved again (${res.status})`);
 	}
 
 	async undo(): Promise<void> {
@@ -159,26 +235,25 @@ export class ActionManager {
 
 	async #runUndo(entry: UndoEntry): Promise<void> {
 		try {
-			await entry.restore();
-			toast('Undone');
+			toast(await entry.restore());
 		} catch (err) {
 			toast(`Undo failed: ${(err as Error).message}`);
 		}
 	}
 
 	/** Move threads to a folder in the LOCAL MIRROR ONLY — an index-overlay
-	 *  patch with zero network. The thread leaves its old folder and shows up
-	 *  in the target folder within a frame; `/api/threads/actions` is the ONLY
-	 *  server write (its websocket echo replaces the overlay with real data).
-	 *  The previous `db.update` here PATCHed the server too, which (a) doubled
-	 *  every archive into two server writes + two echoes and (b) raced the
-	 *  actions endpoint's archive TOGGLE — if the PATCH landed first, `archive`
-	 *  read folder='archive' and flipped the thread straight back to inbox. */
-	#moveLocal(ids: string[], folder: string): void {
-		for (const id of ids) {
+	 *  patch with zero network. `/api/threads/actions` is the ONLY server write
+	 *  (its websocket echo replaces the overlay with real data): a `db.update`
+	 *  here would PATCH the server too, doubling every archive into two writes. */
+	#moveLocal(moves: Map<string, Partial<Thread>>): void {
+		for (const [id, { folder, snoozed_until }] of moves) {
+			if (!folder) continue;
 			void this.#mailboxes
 				.forThread(id)
-				.db.applyLocalPatch('thread', id, { folder } as never)
+				.db.applyLocalPatch('thread', id, {
+					folder,
+					...(snoozed_until !== undefined ? { snoozed_until } : {}),
+				} as never)
 				.catch(() => {});
 		}
 	}
@@ -225,9 +300,7 @@ export class ActionManager {
 	async assign(threads: Thread[], assignee_id: string | null, label: string): Promise<void> {
 		const ids = threads.map((t) => String(t.id));
 		if (!ids.length) return;
-		const patches = new Map(this.#patches);
-		for (const id of ids) patches.set(id, { ...(patches.get(id) ?? {}), assignee_id });
-		this.#patches = patches;
+		const overlay = this.#overlay(new Map(ids.map((id) => [id, { assignee_id }])));
 		const groups = new Map<ReturnType<Mailboxes['forThread']>, string[]>();
 		for (const id of ids) {
 			const mailbox = this.#mailboxes.forThread(id);
@@ -250,31 +323,44 @@ export class ActionManager {
 			);
 			toast(label);
 		} catch (err) {
-			this.#clearPatch(ids);
+			this.#clearOverlay(ids, overlay);
 			toast(`Couldn't assign: ${(err as Error).message}`);
 			return;
 		}
-		setTimeout(() => this.#clearPatch(ids), OVERLAY_TTL);
+		setTimeout(() => this.#clearOverlay(ids, overlay), OVERLAY_TTL);
 	}
 
-	#patchFlags(ids: string[], patch: ReturnType<typeof computeThreadPatch>): void {
+	/** Show `changes` over the list at once. Returns the id that clears them. */
+	#overlay(changes: Map<string, Partial<Thread>>): number {
+		const overlay = this.#next_overlay++;
 		const patches = new Map(this.#patches);
-		for (const id of ids) {
-			patches.set(id, {
-				...(patches.get(id) ?? {}),
-				...(patch.starred !== undefined ? { starred: patch.starred } : {}),
-				...(patch.unread_count !== undefined ? { unread_count: patch.unread_count } : {}),
-			});
+		for (const [id, fields] of changes) {
+			patches.set(id, { ...patches.get(id), ...fields });
+			for (const field of Object.keys(fields)) this.#owners.set(`${id}:${field}`, overlay);
 		}
 		this.#patches = patches;
+		return overlay;
 	}
 
-	#clearPatch(ids: string[]): void {
-		// Same no-op guard as #unhide: the TTL timers call this unconditionally.
-		if (!ids.some((id) => this.#patches.has(id))) return;
+	/** Drop what `overlay` still owns; fields a later one wrote stay. */
+	#clearOverlay(ids: string[], overlay: number): void {
 		const patches = new Map(this.#patches);
-		for (const id of ids) patches.delete(id);
-		this.#patches = patches;
+		let changed = false;
+		for (const id of ids) {
+			const patch = patches.get(id);
+			if (!patch) continue;
+			const left = Object.entries(patch).filter(([field]) => {
+				const key = `${id}:${field}`;
+				if (this.#owners.get(key) !== overlay) return true;
+				this.#owners.delete(key);
+				changed = true;
+				return false;
+			});
+			if (left.length) patches.set(id, Object.fromEntries(left) as Partial<Thread>);
+			else patches.delete(id);
+		}
+		// Same no-op guard as #unhide: the TTL timers call this unconditionally.
+		if (changed) this.#patches = patches;
 	}
 
 	#pushUndo(entry: UndoEntry): void {
@@ -283,34 +369,50 @@ export class ActionManager {
 	}
 
 	/** One request per mailbox the threads live in (a selection can span several). */
-	async #post(
-		ids: string[],
-		action: string,
-		opts: { folder?: string; label_id?: string },
-	): Promise<void> {
+	async #post(ids: string[], action: string, opts: PostOptions): Promise<PostResult> {
 		const groups = new Map<ReturnType<Mailboxes['forThread']>, string[]>();
 		for (const id of ids) {
 			const mailbox = this.#mailboxes.forThread(id);
 			groups.set(mailbox, [...(groups.get(mailbox) ?? []), id]);
 		}
-		await Promise.all(
+		const results = await Promise.all(
 			[...groups].map(async ([mailbox, thread_ids]) => {
 				const res = await mailbox.fetch('/api/threads/actions', {
 					method: 'POST',
 					headers: { 'content-type': 'application/json' },
 					body: JSON.stringify({ thread_ids, action, ...opts }),
 				});
-				if (!res.ok) {
-					const body = (await res.json().catch(() => ({}))) as { message?: string };
-					throw new Error(body.message || `${res.status}`);
-				}
+				const body = (await res.json().catch(() => ({}))) as Partial<PostResult> & {
+					message?: string;
+				};
+				if (!res.ok) throw new Error(body.message || `${res.status}`);
+				return body;
 			}),
 		);
+		return {
+			discarded: results.flatMap((r) => r.discarded ?? []),
+			deleted: results.flatMap((r) => r.deleted ?? []),
+		};
 	}
 }
 
-function snapshot(t: Thread): { folder: string; starred: boolean; unread_count: number } {
-	return { folder: t.folder as string, starred: !!t.starred, unread_count: t.unread_count ?? 0 };
+/** Actions that take a thread out of the folder it's in. */
+const MOVES = new Set<ThreadActionName>(['archive', 'trash', 'spam', 'move', 'snooze']);
+
+type Snapshot = Pick<Thread, 'folder' | 'draft_by'> & {
+	starred: boolean;
+	unread_count: number;
+	snoozed_until: number;
+};
+
+function snapshot(t: Thread): Snapshot {
+	return {
+		folder: t.folder,
+		starred: !!t.starred,
+		unread_count: t.unread_count ?? 0,
+		snoozed_until: t.snoozed_until ?? 0,
+		draft_by: t.draft_by,
+	};
 }
 function stateOf(t: Thread): ThreadStateForAction {
 	return {
@@ -321,45 +423,14 @@ function stateOf(t: Thread): ThreadStateForAction {
 		label_ids: (t.label_ids as string[]) ?? [],
 	};
 }
-
-/**
- * Whether `z` can meaningfully reverse this action. delete (hard delete forever)
- * can't be locally restored, so it never enters the undo stack.
- */
-function isUndoable(action: ThreadActionName): boolean {
-	return action !== 'delete';
-}
-
-function capitalize(s: string): string {
-	return s.charAt(0).toUpperCase() + s.slice(1);
-}
-
-/** The action that reverses a given action (for undo). */
-function inverseAction(action: ThreadActionName): ThreadActionName {
-	switch (action) {
-		case 'archive':
-		case 'trash':
-		case 'spam':
-		case 'delete':
-		case 'move':
-		case 'snooze':
-			return 'move'; // move back to the previous folder (also clears the snooze)
-		case 'star':
-			return 'unstar';
-		case 'unstar':
-			return 'star';
-		case 'read':
-			return 'unread';
-		case 'unread':
-			return 'read';
-		default:
-			return action;
-	}
-}
-
-function undoLabel(action: ThreadActionName, n: number): string {
-	const noun = n === 1 ? 'conversation' : `${n} conversations`;
-	return `${action} ${noun}`;
+/** The part of an action's patch the list shows. */
+function localFields(patch: ThreadPatch): Partial<Thread> {
+	const { folder, starred, unread_count, snoozed_until } = patch;
+	return Object.fromEntries(
+		Object.entries({ folder, starred, unread_count, snoozed_until }).filter(
+			([, value]) => value !== undefined,
+		),
+	) as Partial<Thread>;
 }
 
 const KEY = Symbol('actions');

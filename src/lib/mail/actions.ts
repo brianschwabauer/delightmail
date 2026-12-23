@@ -14,7 +14,9 @@ export type ThreadActionName =
 	| 'unstar'
 	| 'move'
 	| 'label'
-	| 'snooze';
+	| 'snooze'
+	/** Throw away the drafts in a conversation; the conversation itself stays. */
+	| 'discard';
 
 export type Folder =
 	| 'inbox'
@@ -112,15 +114,106 @@ export function computeThreadPatch(
 	}
 }
 
-/** The inverse patch for undo (Ctrl+z). */
-export function invertPatch(before: ThreadStateForAction, patch: ThreadPatch): ThreadPatch {
-	return {
-		folder: patch.folder !== undefined ? before.folder : undefined,
-		starred: patch.starred !== undefined ? before.starred : undefined,
-		unread_count: patch.unread_count !== undefined ? before.unread_count : undefined,
-		label_ids: patch.label_ids !== undefined ? before.label_ids : undefined,
-		mark_read: patch.mark_unread,
-		mark_unread: patch.mark_read,
-		provider_op: 'none',
-	};
+/** What a thread looked like before an action, as far as undo needs to know. */
+export interface ThreadBefore {
+	folder: string;
+	starred: boolean;
+	unread_count: number;
+	snoozed_until: number;
+}
+
+/** One request that puts some of the threads back. */
+export interface UndoStep {
+	thread_ids: string[];
+	action: ThreadActionName;
+	folder?: string;
+	snooze_until?: number;
+}
+
+/**
+ * The requests that reverse an action. A selection can span folders (a search, the
+ * Starred view), so each thread goes back to its own; and a flag is only flipped
+ * back on the threads the action changed.
+ */
+export function undoSteps(
+	action: ThreadActionName,
+	before: ReadonlyMap<string, ThreadBefore>,
+	folder: string | undefined,
+	now: number,
+): UndoStep[] {
+	const idsWhere = (test: (b: ThreadBefore) => boolean) =>
+		[...before].filter(([, b]) => test(b)).map(([id]) => id);
+	const flip = (thread_ids: string[], inverse: ThreadActionName): UndoStep[] =>
+		thread_ids.length ? [{ thread_ids, action: inverse }] : [];
+	switch (action) {
+		case 'star':
+			return flip(idsWhere((b) => !b.starred), 'unstar');
+		case 'unstar':
+			return flip(idsWhere((b) => b.starred), 'star');
+		case 'read':
+			return flip(idsWhere((b) => b.unread_count > 0), 'unread');
+		case 'unread':
+			return flip(idsWhere((b) => b.unread_count === 0), 'read');
+		case 'archive':
+		case 'trash':
+		case 'spam':
+		case 'move':
+		case 'snooze': {
+			const steps = new Map<string, UndoStep>();
+			for (const [id, b] of before) {
+				if (action === 'move' && b.folder === folder) continue;
+				// Back to sleep until the time it was snoozed for, unless that has passed.
+				const snoozed = b.folder === 'snoozed';
+				const asleep = snoozed && b.snoozed_until > now + 1000;
+				const key = asleep ? `snooze:${b.snoozed_until}` : b.folder;
+				const step = steps.get(key);
+				if (step) step.thread_ids.push(id);
+				else if (asleep) {
+					steps.set(key, { thread_ids: [id], action: 'snooze', snooze_until: b.snoozed_until });
+				} else {
+					steps.set(key, { thread_ids: [id], action: 'move', folder: snoozed ? 'inbox' : b.folder });
+				}
+			}
+			return [...steps.values()];
+		}
+		default:
+			return [];
+	}
+}
+
+const FOLDER_LABELS: Record<string, string> = {
+	inbox: 'the inbox',
+	archive: 'the archive',
+	quarantine: 'AI Filtered',
+	notifications: 'Notifications',
+	pitches: 'Pitches',
+};
+
+/** What an action did, for its toast. */
+export function actionLabel(action: ThreadActionName, n: number, folder?: string): string {
+	const what = n === 1 ? '' : ` ${n} conversations`;
+	switch (action) {
+		case 'archive':
+			return `Archived${what}`;
+		case 'trash':
+			return `Moved${what} to trash`;
+		case 'spam':
+			return `Marked${what} as spam`;
+		case 'move':
+			return `Moved${what} to ${FOLDER_LABELS[folder ?? 'inbox'] ?? folder}`;
+		case 'snooze':
+			return `Snoozed${what}`;
+		case 'star':
+			return `Starred${what}`;
+		case 'unstar':
+			return n === 1 ? 'Star removed' : `Removed the star from ${n} conversations`;
+		case 'read':
+			return `Marked${what} as read`;
+		case 'unread':
+			return `Marked${what} as unread`;
+		case 'discard':
+			return n === 1 ? 'Draft discarded' : `Discarded ${n} drafts`;
+		default:
+			return 'Done';
+	}
 }

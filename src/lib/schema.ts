@@ -163,6 +163,9 @@ export const threadTable = Database.table('thread', (s) => ({
 	// When the earliest scheduled send in this conversation goes out (epoch ms);
 	// 0 or unset = nothing scheduled. Drives the Scheduled view and the list tag.
 	scheduled_at: s.number().sortable().optional(),
+	// When the oldest send here that hasn't gone through was made (epoch ms); 0 or
+	// unset = nothing stuck. Drives the Outbox view and the list tag.
+	outbox_at: s.number().sortable().optional(),
 	gmail_thread_ids: s
 		.array(s.object({ account_id: s.string(), thread_id: s.string() }))
 		.optional(),
@@ -268,7 +271,11 @@ export const messageTable = Database.table('message', (s) => ({
 			{ value: 'sent', label: 'Sent' },
 			{ value: 'failed', label: 'Failed' },
 		])
+		.carried()
 		.optional(),
+	// Why the last attempt to send this failed; empty once it goes through. With
+	// status 'sending' it is being retried, with 'failed' it has given up.
+	send_error: s.string().carried().optional(),
 	// Which team member sent an outbound message (a shared address has many
 	// senders). Carried: the reader shows it from the synced doc.
 	sent_by: s

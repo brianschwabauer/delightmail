@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseSearchInput, hasOperators } from './search-operators';
+import { parseSearchInput, hasOperators, isMessageSearch } from './search-operators';
 
 describe('parseSearchInput', () => {
 	it('plain text passes through unchanged', () => {
@@ -45,5 +45,30 @@ describe('parseSearchInput', () => {
 		const p = parseSearchInput('FROM:Bob Hello World');
 		expect(p.from).toBe('bob');
 		expect(p.term).toBe('Hello World');
+	});
+
+	it('extracts to: and subject:, with quotes around spaces', () => {
+		const p = parseSearchInput('to:bob subject:"Q3 plan" budget');
+		expect(p.to).toBe('bob');
+		expect(p.subject).toBe('q3 plan');
+		expect(p.term).toBe('budget');
+		expect(isMessageSearch(p)).toBe(true);
+	});
+
+	it('reads after: and before: as local days, months or years', () => {
+		expect(parseSearchInput('after:2026-03-05').after).toBe(new Date(2026, 2, 5).getTime());
+		expect(parseSearchInput('before:2026/3').before).toBe(new Date(2026, 2, 1).getTime());
+		expect(parseSearchInput('before:2026').before).toBe(new Date(2026, 0, 1).getTime());
+	});
+
+	it('leaves a date it cannot read in the text', () => {
+		expect(parseSearchInput('after:2026-02-31').term).toBe('after:2026-02-31');
+		expect(parseSearchInput('before:friday').term).toBe('before:friday');
+	});
+
+	it('ignores a quoted value that has not been typed yet', () => {
+		const p = parseSearchInput('subject:" ');
+		expect(p.subject).toBeUndefined();
+		expect(p.term).toBe('');
 	});
 });

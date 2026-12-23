@@ -26,10 +26,12 @@ import {
 import { handleOrgConsolidate } from './orgs';
 import { handleAssign } from './teams';
 import { handleDraftReply, handleThreadActions } from './thread-actions';
+import { handleMessageSearch } from './search';
 import {
 	handleSend,
 	handleUndoSend,
 	handleRescheduleSend,
+	handleRetrySend,
 	handleSaveDraft,
 	handleDeleteDraft,
 	handleClaimDrafts,
@@ -132,6 +134,9 @@ async function route(event: RequestEvent): Promise<Response> {
 	}
 
 	// --- messages ---
+	if (pathname === '/api/messages/search' && method === 'POST') {
+		return handleMessageSearch(event);
+	}
 	if (parts[1] === 'messages' && parts[2]) {
 		const id = decodeURIComponent(parts[2]);
 		if (parts[3] === 'body' && method === 'GET') return handleMessageBody(event, id);
@@ -180,6 +185,9 @@ async function route(event: RequestEvent): Promise<Response> {
 	}
 	if (parts[1] === 'send' && parts[3] === 'reschedule' && method === 'POST') {
 		return handleRescheduleSend(event, decodeURIComponent(parts[2]));
+	}
+	if (parts[1] === 'send' && parts[3] === 'retry' && method === 'POST') {
+		return handleRetrySend(event, decodeURIComponent(parts[2]));
 	}
 
 	// --- drafts (autosave) ---

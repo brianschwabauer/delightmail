@@ -8,7 +8,7 @@ import type { Mailbox } from '#lib/clients.ts';
 import type { Message, Thread } from '#lib/schema.ts';
 import { viewToQuery, folderOfView } from './views';
 import { asSeenBy } from './team-state';
-import type { parseSearchInput } from './search-operators';
+import { isMessageSearch, type parseSearchInput } from './search-operators';
 
 export interface ListState {
 	view: string;
@@ -51,6 +51,29 @@ export class ThreadSource {
 	readonly attachmentHits;
 	readonly attachmentMessages;
 	readonly bodyThreads;
+	/** The open conversation, when the list doesn't have it (see `openThread`). */
+	readonly pinned;
+
+	/** What the list handle is asked for, without the paging: a change means the
+	 *  rows on hand answer an earlier question until new ones arrive. */
+	readonly #question = $derived.by(() => {
+		const { limit: _limit, ...query } = this.#listQuery();
+		return JSON.stringify(query);
+	});
+	/** The rows on hand when the question last changed; null once it's answered. */
+	#outdated = $state.raw<unknown>(null);
+
+	/** The message search this list is showing, when it's an operator search. */
+	readonly #message_search = $derived.by(() => {
+		const { searching, parsed, scope, view } = this.#state();
+		if (!searching || !isMessageSearch(parsed)) return null;
+		const { term, from, to, subject, after, before, unread, starred } = parsed;
+		const folder = parsed.folder ?? (scope === 'folder' ? folderOfView(view) : undefined);
+		return JSON.stringify({ term, from, to, subject, after, before, unread, starred, folder });
+	});
+	#found = $state.raw<{ search: string; thread_ids: string[] } | null>(null);
+	/** The operator search couldn't be answered (offline, or the server failed). */
+	failed = $state(false);
 
 	readonly attachmentMessageIds = $derived.by(() =>
 		[...new Set((this.attachmentHits.items ?? []).map((a) => String(a.message_id)))].filter(
@@ -61,19 +84,16 @@ export class ThreadSource {
 	readonly bodyThreadIds = $derived.by(() => {
 		const { searching, parsed, scope, view } = this.#state();
 		if (!searching) return [] as string[];
-		const from = parsed.from;
+		// The previous answer stays up while the next one is on its way.
+		if (this.#message_search) return this.#found?.thread_ids ?? [];
 		const ids = new Set<string>();
 		for (const m of (this.messageHits.items ?? []) as Message[]) {
-			// from: post-filters the hits precisely (the term search is fuzzy).
-			if (from && !(m.from_text ?? '').toLowerCase().includes(from)) continue;
 			if (m.thread_id) ids.add(String(m.thread_id));
 		}
-		if (!from) {
-			const scopeFolder = parsed.folder ?? (scope === 'folder' ? folderOfView(view) : undefined);
-			for (const m of (this.attachmentMessages.items ?? []) as Message[]) {
-				if (scopeFolder && m.folder !== scopeFolder) continue;
-				if (m.thread_id) ids.add(String(m.thread_id));
-			}
+		const scopeFolder = parsed.folder ?? (scope === 'folder' ? folderOfView(view) : undefined);
+		for (const m of (this.attachmentMessages.items ?? []) as Message[]) {
+			if (scopeFolder && m.folder !== scopeFolder) continue;
+			if (m.thread_id) ids.add(String(m.thread_id));
 		}
 		return [...ids];
 	});
@@ -141,35 +161,95 @@ export class ThreadSource {
 		this.#extra = extra + count;
 	}
 
-	constructor(mailbox: Mailbox, state: () => ListState, me: string) {
+	#listQuery() {
+		const { searching, parsed, scope, view, account_id } = this.#state();
+		const limit = this.limit;
+		if (!searching) return { ...viewToQuery(view, { me: this.#me || undefined, account_id }), limit };
+		// Operators about a message are answered by the message rows (below).
+		if (this.#message_search) return NONE_ID;
+		const q = viewToQuery(scope === 'all' ? 'search' : view, { account_id });
+		const where: Record<string, unknown> = { ...(q.where ?? {}) };
+		if (parsed.folder) where.folder = { eq: parsed.folder };
+		if (parsed.starred) where.starred = true;
+		if (parsed.hasAttachment) where.has_attachments = true;
+		if (parsed.unread) where.unread_count = { gt: 0 };
+		return { ...q, where, term: parsed.term || undefined, limit };
+	}
+
+	async #searchMessages(search: string, signal: AbortSignal): Promise<void> {
+		try {
+			const res = await this.mailbox.fetch('/api/messages/search', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: search,
+				signal,
+			});
+			if (!res.ok) throw new Error(String(res.status));
+			const { thread_ids } = (await res.json()) as { thread_ids: string[] };
+			if (signal.aborted) return;
+			this.#found = { search, thread_ids };
+			this.failed = false;
+		} catch {
+			if (signal.aborted) return;
+			this.#found = { search, thread_ids: [] };
+			this.failed = true;
+		}
+	}
+
+	/**
+	 * `pinned_id` names a conversation the page has open that may not be in the
+	 * list (a link, a mail archived on another device); null when there is none.
+	 */
+	constructor(
+		mailbox: Mailbox,
+		state: () => ListState,
+		me: string,
+		pinned_id: () => string | null,
+	) {
 		this.mailbox = mailbox;
 		this.#state = state;
 		this.#me = me;
 		const db = mailbox.db;
 
-		this.results = db.list('thread', () => {
-			const { searching, parsed, scope, view, account_id } = this.#state();
-			const limit = this.limit;
-			if (!searching) return { ...viewToQuery(view, { me: this.#me || undefined, account_id }), limit };
-			const q = viewToQuery(scope === 'all' ? 'search' : view, { account_id });
-			const where: Record<string, unknown> = { ...(q.where ?? {}) };
-			if (parsed.folder) where.folder = { eq: parsed.folder };
-			if (parsed.starred) where.starred = true;
-			if (parsed.hasAttachment) where.has_attachments = true;
-			if (parsed.unread) where.unread_count = { gt: 0 };
-			return { ...q, where, term: parsed.term || undefined, limit };
+		// No debounce: typing already settles before it gets here, and a folder
+		// switch must not leave the last folder's rows looking current.
+		this.results = db.list('thread', () => this.#listQuery(), { debounce: 0 });
+		this.pinned = db.list('thread', () => {
+			const id = pinned_id();
+			return id ? { where: { id: { in: [id] } }, limit: 1 } : NONE_ID;
+		});
+
+		let asked = '';
+		$effect(() => {
+			const question = this.#question;
+			untrack(() => {
+				if (question === asked) return;
+				asked = question;
+				this.#outdated = this.results.hits;
+			});
+		});
+		$effect(() => {
+			const search = this.#message_search;
+			if (!search) {
+				this.failed = false;
+				this.#found = null;
+				return;
+			}
+			const request = new AbortController();
+			void this.#searchMessages(search, request.signal);
+			return () => request.abort();
 		});
 
 		this.messageHits = db.list('message', () => {
 			const { searching, parsed, scope, view } = this.#state();
-			if (!(searching && (parsed.term || parsed.from))) return NONE_THREAD;
+			if (!searching || !parsed.term || this.#message_search) return NONE_THREAD;
 			const where: Record<string, unknown> = {};
 			if (parsed.unread) where.is_read = false;
 			if (parsed.starred) where.is_starred = true;
 			const scopeFolder = parsed.folder ?? (scope === 'folder' ? folderOfView(view) : undefined);
 			if (scopeFolder) where.folder = { eq: scopeFolder };
 			return {
-				term: parsed.term || parsed.from,
+				term: parsed.term,
 				fields: ['subject', 'from_text', 'text_excerpt'],
 				where: Object.keys(where).length ? where : undefined,
 				limit: SEARCH_LIMIT,
@@ -178,7 +258,7 @@ export class ThreadSource {
 
 		this.attachmentHits = db.list('attachment', () => {
 			const { searching, parsed } = this.#state();
-			return searching && parsed.term ? { term: parsed.term, limit: 100 } : NONE_MESSAGE;
+			return searching && parsed.term && !this.#message_search ? { term: parsed.term, limit: 100 } : NONE_MESSAGE;
 		});
 
 		this.attachmentMessages = db.list('message', () =>
@@ -195,7 +275,21 @@ export class ThreadSource {
 	}
 
 	get loading(): boolean {
-		return this.results.status === 'loading' || this.results.status === 'refreshing';
+		const searching = !!this.#message_search && this.#found?.search !== this.#message_search;
+		return searching || this.results.status === 'loading' || this.results.status === 'refreshing';
+	}
+
+	/** Whether the rows on hand answer the view and search being shown now, and not
+	 *  the ones before them. (The handle's own status lags a query change.) */
+	get settled(): boolean {
+		return this.results.status === 'error' || this.#outdated !== this.results.hits;
+	}
+
+	/** The open conversation's row, as the signed-in member sees it. */
+	pinnedThread(id: string): Thread | null {
+		const t = (this.pinned.items as Thread[]).find((row) => String(row.id) === id);
+		if (!t) return null;
+		return this.mailbox.kind === 'team' ? asSeenBy(t, true, this.#me) : t;
 	}
 
 	/**
@@ -211,6 +305,7 @@ export class ThreadSource {
 			this.attachmentHits,
 			this.attachmentMessages,
 			this.bodyThreads,
+			this.pinned,
 		]) {
 			handle.destroy();
 		}

@@ -18,6 +18,7 @@ const VALID_ACTIONS = new Set([
 	'move',
 	'label',
 	'snooze',
+	'discard',
 ]);
 
 /** Snoozes must wake within a sane horizon (1 year) and be in the future. */

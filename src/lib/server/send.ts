@@ -15,6 +15,25 @@ interface SendAttachment {
 	mime_type: string;
 	size?: number;
 }
+
+const MAX_ATTACHMENTS = 30;
+
+/**
+ * Attachments are referenced by an R2 key the client supplies. Every key is
+ * `{org_id}/…`; the SyncEngine reads whatever key lands here and attaches its
+ * bytes to the outbound mail, so a key outside this org would exfiltrate another
+ * tenant's stored mail. Null when any attachment isn't owned by the caller — the
+ * same guard body-endpoint.ts enforces on reads (the client CRUD hooks strip r2_key
+ * for exactly this reason; sends and drafts are the paths that write it).
+ */
+function ownAttachments(list: unknown, org_id: string): SendAttachment[] | null {
+	const attachments = (Array.isArray(list) ? (list as SendAttachment[]) : []).filter(
+		(a) => typeof a?.r2_key === 'string' && a.r2_key && a.filename,
+	);
+	return attachments.every((a) => a.r2_key.startsWith(`${org_id}/`))
+		? attachments.slice(0, MAX_ATTACHMENTS)
+		: null;
+}
 interface SendBody {
 	identity_id: string;
 	to: Address[];
@@ -48,15 +67,12 @@ export async function handleSend(event: RequestEvent): Promise<Response> {
 		return DelightError.badRequest('No recipients').toResponse();
 	}
 
-	// Attachments are referenced by an R2 key the client supplies. Every key is
-	// `{org_id}/…`; the SyncEngine reads whatever key lands here and attaches its
-	// bytes to the outbound mail, so a key outside this org would exfiltrate another
-	// tenant's stored mail. Reject any attachment not owned by the caller — the same
-	// guard body-endpoint.ts enforces on reads (the client CRUD hooks strip r2_key
-	// for exactly this reason; /api/send is the one path that writes it).
-	const attachments = (body.attachments ?? []).filter((a) => a.r2_key && a.filename);
-	const foreign = attachments.find((a) => !a.r2_key.startsWith(`${org_id}/`));
-	if (foreign) return DelightError.badRequest('Invalid attachment').toResponse();
+	// Sending part of what was attached would be worse than not sending.
+	if ((body.attachments?.length ?? 0) > MAX_ATTACHMENTS) {
+		return DelightError.badRequest(`Attach at most ${MAX_ATTACHMENTS} files.`).toResponse();
+	}
+	const attachments = ownAttachments(body.attachments, org_id);
+	if (!attachments) return DelightError.badRequest('Invalid attachment').toResponse();
 
 	let send_at: number | undefined;
 	if (body.send_at != null) {
@@ -93,7 +109,7 @@ export async function handleSend(event: RequestEvent): Promise<Response> {
 			references: body.references ?? [],
 			thread_id: body.thread_id,
 			draft_doc: JSON.stringify(body.draft_doc ?? body.doc ?? {}),
-			attachments: attachments.slice(0, 30),
+			attachments,
 			send_at,
 		} as never,
 		body.identity_id,
@@ -126,27 +142,46 @@ export async function handleRescheduleSend(
 	return Response.json(await db.rescheduleSend(messageId, send_at));
 }
 
+/** POST /api/send/:id/retry — send a message that didn't go through again, now. */
+export async function handleRetrySend(event: RequestEvent, messageId: string): Promise<Response> {
+	const db = event.locals.db;
+	if (!db) return DelightError.badRequest('No mailbox').toResponse();
+	return Response.json(await db.retrySend(messageId));
+}
+
 /** POST /api/drafts — autosave a compose draft. */
 export async function handleSaveDraft(event: RequestEvent): Promise<Response> {
 	const db = event.locals.db;
-	if (!db) return DelightError.badRequest('No mailbox').toResponse();
+	const org_id = event.locals.org_id;
+	if (!db || !org_id) return DelightError.badRequest('No mailbox').toResponse();
 	const body = (await event.request.json().catch(() => null)) as {
 		draft_id?: string;
 		identity_id?: string;
 		to?: Address[];
 		cc?: Address[];
+		bcc?: Address[];
 		subject?: string;
 		doc?: unknown;
 		thread_id?: string;
 		in_reply_to?: string;
 		references?: unknown;
+		attachments?: SendAttachment[];
 	} | null;
 	if (!body?.identity_id) return DelightError.badRequest('Missing identity').toResponse();
+	const attachments = body.attachments ? ownAttachments(body.attachments, org_id) : undefined;
+	if (attachments === null) return DelightError.badRequest('Invalid attachment').toResponse();
 	const result = await db.saveDraft({
 		draft_id: body.draft_id,
 		identity_id: body.identity_id,
 		to: body.to ?? [],
 		cc: body.cc ?? [],
+		bcc: body.bcc ?? [],
+		attachments: attachments?.map((a) => ({
+			filename: a.filename,
+			mime_type: a.mime_type,
+			size: a.size ?? 0,
+			r2_key: a.r2_key,
+		})),
 		subject: body.subject ?? '',
 		doc: JSON.stringify(body.doc ?? {}),
 		thread_id: typeof body.thread_id === 'string' ? body.thread_id : undefined,

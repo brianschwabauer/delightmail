@@ -134,7 +134,7 @@ interface MailboxStub {
 	clearPendingProviderOps(gmail_ids: string[]): Promise<void>;
 	markSendResult(
 		message_id: string,
-		result: { ok: boolean; provider_ids?: Record<string, unknown>; error?: string },
+		result: { ok: boolean; provider_ids?: Record<string, unknown>; error?: string; final?: boolean },
 	): Promise<void>;
 }
 
@@ -294,6 +294,9 @@ export class SyncEngine extends DurableObject<SyncEnv> {
 		await this.scheduleJob('provider_action', action, 0);
 	}
 	async enqueueSendJob(payload: unknown): Promise<void> {
+		// Without a connection no attempt could run, or tell the mailbox why. Refusing
+		// here leaves the message in the mailbox's outbox, which shows the reason.
+		if (!this.#state().org_id) throw new Error('This account is not connected.');
 		await this.scheduleJob('send', payload, 0);
 	}
 
@@ -397,7 +400,11 @@ export class SyncEngine extends DurableObject<SyncEnv> {
 				console.log(
 					`[SyncEngine] job ${job.type} account=${this.#state().account_email ?? '(no state)'} attempts=${job.attempts}`,
 				);
-				await this.#runJob(job.type as JobType, safeParse(job.payload));
+				await this.#runJob(
+					job.type as JobType,
+					safeParse(job.payload),
+					job.attempts + 1 >= MAX_ATTEMPTS,
+				);
 				this.#sql.exec(`DELETE FROM job WHERE id = ?`, job.id);
 			} catch (err) {
 				const attempts = job.attempts + 1;
@@ -445,7 +452,7 @@ export class SyncEngine extends DurableObject<SyncEnv> {
 		}
 	}
 
-	async #runJob(type: JobType, payload: unknown): Promise<void> {
+	async #runJob(type: JobType, payload: unknown, last_attempt: boolean): Promise<void> {
 		switch (type) {
 			case 'backfill_page':
 				return this.#backfillPage(payload as { page_token: string | null });
@@ -456,7 +463,7 @@ export class SyncEngine extends DurableObject<SyncEnv> {
 			case 'provider_action':
 				return this.#providerAction(payload as ProviderActionPayload);
 			case 'send':
-				return this.#sendMessage(payload as SendPayload);
+				return this.#sendMessage(payload as SendPayload, last_attempt);
 			case 'poll_imap':
 				return this.#pollImap();
 			case 'cache_images':
@@ -765,7 +772,7 @@ export class SyncEngine extends DurableObject<SyncEnv> {
 		);
 	}
 
-	async #sendMessage(payload: SendPayload): Promise<void> {
+	async #sendMessage(payload: SendPayload, last_attempt: boolean): Promise<void> {
 		const state = this.#state();
 		// Idempotency guard: if a prior attempt already delivered this message, never
 		// re-send — just re-affirm the result to the mailbox and stop.
@@ -774,15 +781,25 @@ export class SyncEngine extends DurableObject<SyncEnv> {
 			await this.#mailbox().markSendResult(payload.message_id, prior);
 			return;
 		}
+		// Never send part of a message. A body or a file that isn't in storage won't
+		// turn up on a retry either, so the send stops here and says what is missing.
+		const missing = async (what: string) => {
+			await this.#mailbox().markSendResult(payload.message_id, {
+				ok: false,
+				final: true,
+				error: `${what} is missing from storage.`,
+			});
+		};
 		const htmlObj = payload.body_keys?.html ? await this.env.R2.get(payload.body_keys.html) : null;
 		const textObj = payload.body_keys?.text ? await this.env.R2.get(payload.body_keys.text) : null;
-		const html = htmlObj ? await htmlObj.text() : '';
-		const text = textObj ? await textObj.text() : '';
+		if (!htmlObj || !textObj) return missing('The text of this message');
+		const html = await htmlObj.text();
+		const text = await textObj.text();
 		// Pull each attachment's bytes from R2 and base64-encode for the MIME build.
 		const attachments = [];
 		for (const att of payload.attachments ?? []) {
 			const obj = await this.env.R2.get(att.r2_key);
-			if (!obj) continue;
+			if (!obj) return missing(`The attachment "${att.filename}"`);
 			attachments.push({
 				filename: att.filename,
 				mime_type: att.mime_type,
@@ -858,7 +875,10 @@ export class SyncEngine extends DurableObject<SyncEnv> {
 			result = { ok: false, error: err instanceof Error ? err.message : String(err) };
 		}
 		if (result.ok) this.#recordSendResult(payload.message_id, result);
-		await this.#mailbox().markSendResult(payload.message_id, result);
+		await this.#mailbox().markSendResult(payload.message_id, {
+			...result,
+			final: !result.ok && last_attempt,
+		});
 		if (!result.ok) throw new Error(result.error); // let the job retry with backoff
 	}
 
