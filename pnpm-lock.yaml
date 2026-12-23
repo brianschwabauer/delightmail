@@ -18,8 +18,8 @@ importers:
         specifier: ^2.9.0
         version: 2.9.0(@delightstack/styles@1.6.0)(svelte@5.57.3)
       '@delightstack/database':
-        specifier: ^3.2.6
-        version: 3.2.6(svelte@5.57.3)
+        specifier: ^3.2.7
+        version: 3.2.7(svelte@5.57.3)
       '@delightstack/editor':
         specifier: ^2.3.2
         version: 2.3.2(@delightstack/components@2.9.0(@delightstack/styles@1.6.0)(svelte@5.57.3))(svelte@5.57.3)
@@ -193,8 +193,8 @@ packages:
       three:
         optional: true
 
-  '@delightstack/database@3.2.6':
-    resolution: {integrity: sha512-2qcJhKStzrfWj0GEXPnZ3XPm5PNVXik4XAMREQbxGRRez0EDPUSicdK9TRH1oj3iQLhIARwBbLxUiQ99nIxslw==}
+  '@delightstack/database@3.2.7':
+    resolution: {integrity: sha512-e0OwYIK03Gecw52+hSISBxm3371wN85FD/VmV2mAL6c2nd+T+7V5huXSQM4PRDh1c21/2XlIW5eEvtYWRPLBPg==}
     peerDependencies:
       svelte: ^5.36.0
     peerDependenciesMeta:
@@ -1557,7 +1557,7 @@ snapshots:
 
   '@delightstack/ai@1.3.0(svelte@5.57.3)':
     dependencies:
-      '@delightstack/database': 3.2.6(svelte@5.57.3)
+      '@delightstack/database': 3.2.7(svelte@5.57.3)
       '@delightstack/utilities': 1.6.0(svelte@5.57.3)
       '@delightstack/websocket': 2.5.0(svelte@5.57.3)
     optionalDependencies:
@@ -1582,7 +1582,7 @@ snapshots:
       svelte: 5.57.3
       thumbhash: 0.1.1
 
-  '@delightstack/database@3.2.6(svelte@5.57.3)':
+  '@delightstack/database@3.2.7(svelte@5.57.3)':
     dependencies:
       '@delightstack/utilities': 1.6.0(svelte@5.57.3)
       comlink: 4.4.2
@@ -1612,7 +1612,7 @@ snapshots:
   '@delightstack/images@1.2.8(svelte@5.57.3)':
     dependencies:
       '@cloudflare/containers': 0.1.1
-      '@delightstack/database': 3.2.6(svelte@5.57.3)
+      '@delightstack/database': 3.2.7(svelte@5.57.3)
       '@delightstack/utilities': 1.6.0(svelte@5.57.3)
       thumbhash: 0.1.1
     transitivePeerDependencies:
@@ -1629,7 +1629,7 @@ snapshots:
 
   '@delightstack/websocket@2.5.0(svelte@5.57.3)':
     dependencies:
-      '@delightstack/database': 3.2.6(svelte@5.57.3)
+      '@delightstack/database': 3.2.7(svelte@5.57.3)
       '@delightstack/utilities': 1.6.0(svelte@5.57.3)
       comlink: 4.4.2
     optionalDependencies:
