@@ -68,59 +68,38 @@
 
 {#if show}
 	<div class="prompt" role="dialog" aria-label="Register a passkey">
-		<div class="text">
-			<strong>Set up a passkey</strong>
-			<span>Sign in instantly next time — no email needed.</span>
-		</div>
+		<div class="text">Sign in with a passkey instead of an email code?</div>
 		<div class="actions">
 			<!-- One size for both, so the pair reads as a choice rather than a
 			     big button with a stray link beside it. -->
-			<Button size="0" loading={busy} onclick={register}>Add passkey</Button>
+			<Button size="0" loading={busy} onclick={register}>Add</Button>
 			<Button size="0" outline onclick={dismiss}>Not now</Button>
 		</div>
 	</div>
 {/if}
 
 <style>
+	/* Sits in the folder rail, above Settings: nothing to read or answer there, and
+	   clear of the toasts. */
 	.prompt {
-		--inset: var(--space-4);
-		position: fixed;
-		right: var(--space-4);
-		bottom: calc(28px + var(--space-3));
-		z-index: 50;
-		max-width: 320px;
+		--inset: var(--space-2);
 		display: flex;
 		flex-direction: column;
-		gap: var(--space-3);
+		gap: var(--space-2);
+		margin-bottom: var(--space-2);
 		padding: var(--inset);
 		background: var(--color-bg-1);
 		border: 1px solid var(--color-border);
 		/* Concentric with the buttons in its bottom corner: their radius + the inset. */
 		border-radius: calc(var(--radius-md) + var(--inset));
-		box-shadow: var(--shadow-lg, 0 8px 24px rgba(0, 0, 0, 0.18));
 		@supports (corner-shape: squircle) {
 			corner-shape: squircle;
 			border-radius: calc((var(--radius-md) + var(--inset)) * 2);
 		}
 	}
-	/* Phones: no status bar, and the compose button owns the bottom-right
-	   corner — sit full-width above it instead of covering it. */
-	@media (max-width: 767px) {
-		.prompt {
-			left: var(--space-3);
-			right: var(--space-3);
-			max-width: none;
-			bottom: calc(56px + var(--space-4) * 2 + env(safe-area-inset-bottom));
-		}
-	}
 	.text {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
+		padding: var(--space-1);
 		font-size: var(--font-size-0);
-	}
-	.text span {
-		color: var(--color-text-disabled);
 	}
 	.actions {
 		display: flex;

@@ -47,9 +47,18 @@
 		| 'message-square'
 		| 'plus'
 		| 'maximize'
-		| 'chevron_down';
+		| 'chevron_down'
+		| 'triangle-alert'
+		| 'folder-input'
+		| 'outbox';
 
 	const ICONS: Record<IconName, string> = {
+		'triangle-alert':
+			'<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+		'folder-input':
+			'<path d="M2 9V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1"/><path d="M2 13h10"/><path d="m9 16 3-3-3-3"/>',
+		outbox:
+			'<path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 7.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-4.89"/><path d="M12 10V2"/><path d="m8.5 5.5 3.5-3.5 3.5 3.5"/>',
 		users:
 			'<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
 		plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',

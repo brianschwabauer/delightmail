@@ -7,7 +7,6 @@
 	import { verifiedAvatarUrl } from '#lib/mail/avatar.svelte.ts';
 	import { threadSenderLabel, threadParticipants } from '#lib/mail/participants.ts';
 	import { useScope } from '#lib/mail/scope.svelte.ts';
-	import { isMobile } from '#lib/mobile.ts';
 	import type { Thread } from '#lib/schema.ts';
 
 	const scope = useScope();
@@ -21,6 +20,8 @@
 		onOpen: (index: number) => void;
 		onCursor: (index: number) => void;
 		onToggleSelect?: (index: number) => void;
+		/** Shift+click: select everything from the last row to this one. */
+		onSelectTo?: (index: number) => void;
 		/** Reports how many rows fit the viewport — drives PageUp/PageDown paging. */
 		onRows?: (rows: number) => void;
 		/** Scrolled near the last loaded row: time to load the next page. */
@@ -36,6 +37,8 @@
 		leaving?: Set<string>;
 		/** The current view — drives the per-folder empty-state copy. */
 		view?: string;
+		/** The search couldn't be answered (offline). */
+		failed?: boolean;
 		/** The user just cleared the last inbox thread THIS session — the empty
 		 *  state earns a small ceremony instead of appearing cold. */
 		celebrate?: boolean;
@@ -54,6 +57,7 @@
 		onOpen,
 		onCursor,
 		onToggleSelect,
+		onSelectTo,
 		onRows,
 		onNearEnd,
 		onSwipe,
@@ -61,6 +65,7 @@
 		selecting = false,
 		leaving = new Set(),
 		view = 'inbox',
+		failed = false,
 		celebrate = false,
 		assigneeOf,
 		hasDraft,
@@ -73,16 +78,18 @@
 		notifications: { title: 'All quiet', sub: 'No alerts, builds or bot mail right now.' },
 		pitches: { title: 'Nobody selling', sub: 'Cold outreach lands here, not in your inbox.' },
 		starred: { title: 'No stars', sub: 'Press s on anything worth keeping close.' },
-		snoozed: { title: 'Nothing sleeping', sub: 'b snoozes a thread until it matters.' },
+		snoozed: { title: 'Nothing sleeping', sub: 'z snoozes a thread until it matters.' },
 		scheduled: { title: 'Nothing waiting to go', sub: 'Ctrl+Shift+Enter picks when a message sends.' },
+		outbox: { title: 'Everything went out', sub: 'A message that can’t be sent waits here.' },
 		sent: { title: 'Nothing sent yet', sub: 'c starts a message.' },
 		drafts: { title: 'Nothing half-written', sub: 'Drafts autosave as you type.' },
 		archive: { title: 'The archive is empty', sub: 'e files things away, out of sight.' },
 		spam: { title: 'No spam', sub: 'As it should be.' },
 		trash: { title: 'Empty', sub: 'As it should be.' },
-		search: { title: 'No matches', sub: 'Try from:, has:attachment, is:unread…' },
+		search: { title: 'No matches', sub: 'Try from:, to:, subject:, before:, has:attachment…' },
 	};
-	const empty = $derived(EMPTY_COPY[view] ?? { title: 'All clear', sub: 'Nothing here right now.' });
+	const SEARCH_FAILED = { title: 'Couldn’t search', sub: 'from:, to:, subject: and dates need a connection.' };
+	const empty = $derived(failed ? SEARCH_FAILED : EMPTY_COPY[view] ?? { title: 'All clear', sub: 'Nothing here right now.' });
 	// A quiet moment of ceremony for the celebratory case only.
 	const ZERO_LINES = ['All clear.', 'Nothing needs you.', 'Enjoy the quiet.', 'Go touch grass.'];
 	const zeroLine = ZERO_LINES[new Date().getDate() % ZERO_LINES.length];
@@ -177,10 +184,10 @@
 		swipeSettling = false;
 	}
 
-	// Phones give the preview its own line: sharing one line with the subject at
-	// ~400px cut both to a few words ("Re: Q3 planning doc — one m… — One more t…").
-	const stacked = $derived(isMobile.current && density !== 'compact');
-	const ROW_H = $derived(density === 'compact' ? 48 : stacked ? 88 : 68);
+	// The preview gets its own line: sharing one with the subject at ~400px, the
+	// width of this column everywhere, cut both to a few words.
+	const stacked = $derived(density !== 'compact');
+	const ROW_H = $derived(stacked ? 88 : 48);
 	const OVERSCAN = 20;
 
 	let viewport = $state<HTMLDivElement>();
@@ -229,7 +236,11 @@
 		yst.setDate(now.getDate() - 1);
 		if (d.toDateString() === yst.toDateString()) return 'Yesterday';
 		if (now.getTime() - ts < 7 * 864e5) return d.toLocaleDateString(undefined, { weekday: 'short' });
-		return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+		return d.toLocaleDateString(undefined, {
+			month: 'short',
+			day: 'numeric',
+			...(d.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }),
+		});
 	}
 	// `participant_text` is the search blob ("Name email, Name email"), not a label —
 	// name the other people on the thread, leaving the user out.
@@ -248,7 +259,7 @@
 </script>
 
 <div
-	class="viewport"
+	class="viewport quiet-scroll"
 	class:selecting
 	bind:this={viewport}
 	bind:clientHeight={height}
@@ -279,8 +290,14 @@
 					ontouchmove={onTouchMove}
 					ontouchend={onTouchEnd}
 					ontouchcancel={onTouchCancel}
-					onclick={() => {
+					onmousedown={(e) => {
+						// Selecting rows, not the text between them.
+						if (e.shiftKey) e.preventDefault();
+					}}
+					onclick={(e) => {
+						if (e.shiftKey && onSelectTo) return onSelectTo(index);
 						onCursor(index);
+						if ((e.ctrlKey || e.metaKey) && onToggleSelect) return onToggleSelect(index);
 						// In mobile selection mode a tap toggles membership; it never opens.
 						if (selecting && onToggleSelect) onToggleSelect(index);
 						else onOpen(index);
@@ -302,7 +319,15 @@
 						     animation). Wrapping span stops the click from opening the thread. -->
 						<!-- svelte-ignore a11y_click_events_have_key_events -->
 						<!-- svelte-ignore a11y_no_static_element_interactions -->
-						<span class="check" onclick={(e) => e.stopPropagation()}>
+						<span
+							class="check"
+							onclickcapture={(e) => {
+								if (!e.shiftKey || !onSelectTo) return;
+								e.preventDefault();
+								e.stopPropagation();
+								onSelectTo(index);
+							}}
+							onclick={(e) => e.stopPropagation()}>
 							<Checkbox
 								checked={isSel}
 								size={density === 'compact' ? '0' : '1'}
@@ -322,6 +347,9 @@
 									<Icon name="clock" size={11} />{fmtWake(t.scheduled_at ?? 0)}
 								</span>
 							{/if}
+							{#if (t.outbox_at ?? 0) > 0}
+								<span class="unsent"><Icon name="triangle-alert" size={11} />Not sent</span>
+							{/if}
 							{#if t.has_attachments}<span class="clip" aria-hidden="true"><Icon name="paperclip" size={12} /></span>{/if}
 							{#if t.starred}<span class="star" aria-hidden="true"><Icon name="star" size={12} fill /></span>{/if}
 							<span class="time">{fmtTime(t.last_message_at)}</span>
@@ -333,11 +361,8 @@
 									title="Assigned to {assignee === 'You' ? 'you' : assignee}">{assignee.trim()[0]?.toUpperCase()}</span>
 							{/if}
 						</div>
-						<div class="line2" class:stacked>
+						<div class="line2">
 							<span class="subject">{t.subject || '(no subject)'}</span>
-							{#if !stacked && (!density || density === 'comfortable')}
-								{#if t.snippet}<span class="snippet">— {t.snippet}</span>{/if}
-							{/if}
 							{#if t.message_count > 1}<span class="count">{t.message_count}</span>{/if}
 						</div>
 						{#if stacked && t.snippet}
@@ -620,6 +645,16 @@
 		font-weight: var(--font-weight-semibold, 600);
 		font-variant-numeric: tabular-nums;
 	}
+	/* A send in this conversation hasn't gone through. */
+	.unsent {
+		display: inline-flex;
+		flex-shrink: 0;
+		align-items: center;
+		gap: 3px;
+		color: var(--color-error, oklch(0.6 0.2 25));
+		font-size: 0.72rem;
+		font-weight: var(--font-weight-semibold, 600);
+	}
 	.time {
 		margin-left: auto;
 		flex-shrink: 0;
@@ -638,8 +673,6 @@
 		min-width: 0;
 	}
 	.subject {
-		flex-shrink: 0;
-		max-width: 60%;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
@@ -648,11 +681,6 @@
 	.row.unread .subject {
 		color: var(--color-text);
 		font-weight: var(--font-weight-semibold, 600);
-	}
-	.snippet {
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
 	}
 	.count {
 		margin-left: auto;
@@ -663,21 +691,13 @@
 		font-variant-numeric: tabular-nums;
 		color: var(--color-text-muted, var(--color-text-disabled));
 	}
-	/* Phone layout: the subject gets the whole line (not 60%)… */
-	.line2.stacked .subject {
-		max-width: none;
-		flex-shrink: 1;
-	}
-	/* …and the preview its own. */
+	/* The preview has its own line, so the subject gets all of its. */
 	.line3 {
 		font-size: var(--font-size-0);
 		color: var(--color-text-disabled);
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
-	}
-	.compact .line2 .snippet {
-		display: none;
 	}
 
 	.empty {

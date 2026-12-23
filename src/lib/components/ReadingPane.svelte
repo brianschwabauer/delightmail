@@ -22,6 +22,7 @@
 	} from '#lib/mail/participants.ts';
 	import { useScope } from '#lib/mail/scope.svelte.ts';
 	import { warmMessages, rememberMessages } from '#lib/mail/warm-threads.ts';
+	import { storedFiles, type StoredFile } from '#lib/mail/stored-files.ts';
 	import MessageBody from './MessageBody.svelte';
 	import { orgHeaders, withOrg } from '#lib/mail/org-url.ts';
 	import type { ComposeInit } from './Compose.svelte';
@@ -545,6 +546,13 @@
 			return;
 		}
 		const r = row!;
+		const attachments = r.attachment_count ? await draftAttachments(id, tid) : [];
+		if (String(threadId) !== tid || isDismissed(id)) return;
+		if (attachments.length < (r.attachment_count ?? 0)) {
+			// Opened without its files, the draft's next save would drop them.
+			toast('Couldn’t load this draft’s attachments. Check your connection and open it again.');
+			return;
+		}
 		let bodyDoc: unknown;
 		try {
 			bodyDoc = r.draft_doc ? JSON.parse(r.draft_doc) : undefined;
@@ -561,6 +569,8 @@
 				kind: standalone ? undefined : r.in_reply_to ? 'reply' : 'forward',
 				to: addrs(r.to) as ComposeInit['to'],
 				cc: addrs(r.cc) as ComposeInit['cc'],
+				bcc: addrs(r.bcc) as ComposeInit['bcc'],
+				attachments,
 				subject: r.subject ?? '',
 				bodyDoc,
 				identity_email: r.identity_email ?? r.from?.email ?? undefined,
@@ -573,6 +583,22 @@
 				draft_org,
 			},
 		};
+	}
+
+	/** The files saved with a draft. The synced rows carry no storage key, which
+	 *  sending them again needs, so this reads the full ones. */
+	async function draftAttachments(id: string, tid: string) {
+		const list = mailboxes
+			.forThread(tid)
+			.db.list('attachment', { where: { message_id: { eq: id } }, limit: 50, sparse: false } as never);
+		try {
+			const res = (await list.load()) as unknown as { hits?: Array<{ document?: StoredFile }> };
+			return storedFiles(res.hits);
+		} catch {
+			return [];
+		} finally {
+			list.destroy();
+		}
 	}
 
 	/** The composer the dock shows: a reply just started here, else your saved draft. */
@@ -1071,8 +1097,7 @@
 			} catch {
 				bodyDoc = undefined;
 			}
-			// The reader opens the new draft from its row, which keeps neither Bcc
-			// nor attachments; this copy carries them (see draft-memory).
+			// Remembered so the reader opens it without waiting for the row to sync.
 			const standalone = docs.every((x) => String(x.id) === id);
 			rememberDraft(id, {
 				kind: standalone ? undefined : r.in_reply_to ? 'reply' : 'forward',
@@ -1091,6 +1116,23 @@
 			});
 			dockMode = 'reply';
 			focusPending = true;
+		} catch {
+			toast('Couldn’t reach the outbox.');
+		} finally {
+			schedBusy = null;
+		}
+	}
+	// --- a send that didn't go through ---
+	async function retrySend(m: Message) {
+		const id = String(m.id);
+		schedBusy = id;
+		try {
+			const res = await fetch(`/api/send/${encodeURIComponent(id)}/retry`, {
+				method: 'POST',
+				headers: orgHeaders(org),
+			});
+			const body = (await res.json().catch(() => ({}))) as { ok?: boolean };
+			toast(res.ok && body.ok ? 'Trying again.' : 'Couldn’t try again. Edit it and send it as new.');
 		} catch {
 			toast('Couldn’t reach the outbox.');
 		} finally {
@@ -1271,7 +1313,11 @@
 					{/if}
 				</div>
 				{#if onReply || onAct}
-					<div class="toolbar" role="toolbar" aria-label="Conversation actions">
+					<div
+						class="toolbar"
+						class:team={team && onAssign}
+						role="toolbar"
+						aria-label="Conversation actions">
 						{#if onReply}
 							<!-- One split button: the likely answer on the face (Reply all when
 							     others are on the thread), the other two behind the chevron. -->
@@ -1309,9 +1355,9 @@
 										dense
 										pill
 										translucent
-										class="neutral"
+										class="neutral to-draft"
 										onclick={() => composerRef?.focusStart()}>
-										<Icon name="chevron-down" size={15} /><span class="pill-label"
+										<Icon name="pencil" size={15} /><span class="pill-label"
 											>{composing.explicit ? 'Your reply' : 'Your draft'}</span>
 									</Button>
 								</Hint>
@@ -1328,7 +1374,7 @@
 									class="neutral assign {assignee ? 'taken' : ''}"
 									popover_placement="bottom-start"
 									popover_close_on_inside_click>
-									<Icon name={assignee ? 'user' : 'user-plus'} size={15} /><span class="pill-label"
+									<Icon name={assignee ? 'user' : 'user-plus'} size={15} /><span class="pill-label who"
 										>{assigneeName ?? 'Assign'}</span>
 									{#snippet menu()}
 										<List>
@@ -1376,9 +1422,9 @@
 									</Button>
 								</Hint>
 							{/if}
-							<Hint label="Delete" keys={['d']}>
+							<Hint label="Move to trash" keys={['d']}>
 								<Button size="00" dense pill translucent class="neutral" onclick={() => onAct('trash')}>
-									<Icon name="trash" size={15} /><span class="pill-label">Delete</span>
+									<Icon name="trash" size={15} /><span class="pill-label">Trash</span>
 								</Button>
 							</Hint>
 							<Button
@@ -1689,6 +1735,25 @@
 					onclick={() => sendScheduledNow(m)}>Send now</Button>
 			</div>
 		{/if}
+		{#if m.send_error && !m.is_draft}
+			{@const failed = m.send_status === 'failed'}
+			<div class="sched-bar unsent-bar" role="status">
+				<Icon name="triangle-alert" size={15} />
+				<span class="sched-when">
+					{failed ? 'Not sent.' : 'Not sent yet, trying again.'}
+					{m.send_error}
+				</span>
+				{#if failed}
+					<Button
+						size="0"
+						transparent
+						disabled={schedBusy === String(m.id)}
+						onclick={() => editScheduled(m)}>Edit</Button>
+				{/if}
+				<Button size="0" disabled={schedBusy === String(m.id)} onclick={() => retrySend(m)}
+					>Try now</Button>
+			</div>
+		{/if}
 		<Expand show={open}>
 			<!-- Mounted on first open and kept after, so closing animates instead
 			     of the body vanishing. A never-opened message loads no frame. -->
@@ -1819,23 +1884,22 @@
 		/* The toolbar drops its pill labels when the column gets narrow. */
 		container: head / inline-size;
 	}
-	/* The subject has priority over the toolbar. A short subject shares its line
-	   with the icons; one that would have to wrap to make room for them pushes the
-	   toolbar onto its own line instead — and wrap-reverse puts that line ABOVE the
-	   subject, so the subject keeps the full width and the icons stay top-right. */
+	/* A long subject wraps beside the star, which stays top-right. */
 	.subject-row {
 		display: flex;
-		flex-wrap: wrap-reverse;
 		align-items: flex-start;
 		gap: var(--space-1) var(--space-2);
+		--_control: 36px;
 	}
 	.subject-row .subject {
-		flex: 1 1 auto;
+		flex: 1;
 		min-width: 0;
+		/* The first line is level with the middle of the buttons beside it. */
+		padding-block: calc((var(--_control) - 1lh) / 2);
+		overflow-wrap: anywhere;
 	}
 	.subject-row .star {
-		/* optically center against the subject's first line */
-		margin-top: 3px;
+		height: var(--_control);
 	}
 	.star {
 		display: inline-flex;
@@ -1858,6 +1922,7 @@
 	}
 	.subject-row :global(.button.transparent.star-toggle) {
 		flex-shrink: 0;
+		height: var(--_control);
 		--color-text: var(--_ink-muted);
 		--color-text-active: var(--_ink);
 	}
@@ -1911,11 +1976,24 @@
 			margin-left: auto;
 		}
 	}
-	/* Too narrow for the labelled row: the pills go icon-only (their hints still
-	   name them) rather than wrapping the toolbar onto two lines. */
+	/* Too narrow for the labelled row: the pills go icon-only (a screen reader
+	   still reads the label) rather than wrapping the toolbar onto two lines. */
 	@container head (max-width: 560px) {
 		.pill-label {
-			display: none;
+			position: absolute;
+			width: 1px;
+			overflow: hidden;
+			clip-path: inset(50%);
+		}
+	}
+	/* A team conversation has one more pill, and who has it is worth reading. With
+	   a draft open there are two more, so the labels go sooner. */
+	@container head (max-width: 700px) {
+		.toolbar.team:has(:global(.to-draft)) .pill-label:not(.who) {
+			position: absolute;
+			width: 1px;
+			overflow: hidden;
+			clip-path: inset(50%);
 		}
 	}
 	.menu-row {
@@ -2474,6 +2552,12 @@
 			color: var(--color-primary);
 		}
 	}
+	.unsent-bar {
+		background: oklch(from var(--color-error) l c h / 0.1);
+		& > :global(svg) {
+			color: var(--color-error);
+		}
+	}
 	.sched-when {
 		flex: 1;
 		min-width: 0;
@@ -2594,9 +2678,8 @@
 		.backbtn {
 			display: grid;
 			place-items: center;
-			align-self: center;
 			width: 40px;
-			height: 40px;
+			height: var(--_control);
 			margin-left: calc(-1 * var(--space-2));
 			border: none;
 			border-radius: var(--radius-md);
@@ -2619,9 +2702,6 @@
 		   stays put, as before. */
 		.thread {
 			--stick-top: 0px;
-		}
-		.subject-row {
-			flex-wrap: wrap;
 		}
 		.body-surface.bare {
 			margin-left: 0;

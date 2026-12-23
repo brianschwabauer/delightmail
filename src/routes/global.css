@@ -42,6 +42,28 @@ body {
 	height: 100%;
 }
 
+/* The app never scrolls the page itself, only its panes. The base styles reserve
+   a strip for a page scrollbar, which here is an empty band on the right edge. */
+html {
+	scrollbar-gutter: auto;
+}
+
+/* A pane's scrollbar shows while the pointer is over it, then fades. */
+@property --dm-scroll-thumb {
+	syntax: '<color>';
+	inherits: true;
+	initial-value: transparent;
+}
+.quiet-scroll {
+	--dm-scroll-thumb: transparent;
+	--scrollbar-thumb-color: var(--dm-scroll-thumb);
+	transition: --dm-scroll-thumb 300ms;
+	&:hover {
+		--dm-scroll-thumb: rgb(128 128 128 / 0.5);
+		transition: none;
+	}
+}
+
 body {
 	margin: 0;
 	background: var(--color-bg-1);

@@ -90,6 +90,9 @@ export class Keyboard {
 			);
 			if (!globalMatch) return;
 		}
+		// Enter and Space press the control you tabbed to. (A control that only
+		// holds focus because it was clicked doesn't count: ↵ is back to the list.)
+		if ((token === 'Enter' || token === 'Space') && isFocusedControl(event.target)) return;
 
 		// Resolve a pending chord.
 		if (this.pendingChord) {
@@ -197,6 +200,14 @@ export function tokenize(event: KeyboardEvent): string | null {
 		mods.push('Shift');
 	}
 	return mods.length ? `${mods.join('+')}+${base}` : base;
+}
+
+function isFocusedControl(target: EventTarget | null): boolean {
+	return (
+		target instanceof HTMLElement &&
+		target.matches('button, a[href], summary, [role="button"], [role="menuitem"]') &&
+		target.matches(':focus-visible')
+	);
 }
 
 function isEditingTarget(target: EventTarget | null): boolean {

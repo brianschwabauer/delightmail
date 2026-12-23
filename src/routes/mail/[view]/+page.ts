@@ -9,6 +9,7 @@ const VIEWS = new Set([
 	'starred',
 	'snoozed',
 	'scheduled',
+	'outbox',
 	'sent',
 	'drafts',
 	'archive',

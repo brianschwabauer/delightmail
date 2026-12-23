@@ -2,14 +2,15 @@
 	import { tick, onMount, onDestroy, untrack, getContext } from 'svelte';
 	import { afterNavigate, goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { Button, Input, toast } from '@delightstack/components';
+	import { Button, Input, List, ListItem, toast } from '@delightstack/components';
 	import { withOrg } from '#lib/mail/org-url.ts';
 	import { isMobile } from '#lib/mobile.ts';
 	import Icon from '#lib/components/Icon.svelte';
-	import { viewToQuery, viewTitle } from '#lib/mail/views.ts';
+	import { viewToQuery, viewTitle, folderOfView } from '#lib/mail/views.ts';
 	import { ThreadSource } from '#lib/mail/thread-source.svelte.ts';
 	import { mergeThreads } from '#lib/mail/merge-threads.ts';
 	import { useMailboxes } from '#lib/mail/mailboxes.svelte.ts';
+	import type { Mailbox } from '#lib/clients.ts';
 	import { parseSearchInput } from '#lib/mail/search-operators.ts';
 	import SnoozeChordMenu from '#lib/components/SnoozeChordMenu.svelte';
 	import { currentDensity, resolvedScheme, type Density } from '#lib/theme.ts';
@@ -19,7 +20,16 @@
 	import { useActions } from '#lib/mail/actions-client.svelte.ts';
 	import { useScope } from '#lib/mail/scope.svelte.ts';
 	import { useFocus } from '#lib/mail/focus.svelte.ts';
-	import { replySubject, replyRecipients, buildQuoteDoc } from '#lib/mail/compose.ts';
+	import {
+		replySubject,
+		replyRecipients,
+		buildForwardDoc,
+		buildQuoteDoc,
+		textToDoc,
+	} from '#lib/mail/compose.ts';
+	import { htmlToBlocks } from '#lib/mail/html-doc.ts';
+	import { bodyUrl } from '#lib/mail/body-url.ts';
+	import { storedFiles, type StoredFile } from '#lib/mail/stored-files.ts';
 	import { resolveReplyIdentity, type IdentityLike } from '#lib/mail/identity.ts';
 	import { parseParticipantText } from '#lib/mail/participants.ts';
 	import ThreadList from '#lib/components/ThreadList.svelte';
@@ -75,21 +85,25 @@
 		return () => clearTimeout(timer);
 	});
 	const parsed = $derived(parseSearchInput(queryTerm));
+	/** Whether the list is showing search results. */
+	const showing_search = $derived(searching && !!queryTerm);
 
 	// One list per mailbox (personal + each team), merged into the single list the
 	// page shows. Searches run in every mailbox too.
+	/** The open conversation, while the list doesn't have it: it's queried by id. */
+	let pinned_id = $state<string | null>(null);
 	const sources = mailboxes.all.map(
 		(mb) =>
 			new ThreadSource(mb, () => ({
 				view,
-				searching: searching && !!queryTerm,
+				searching: showing_search,
 				parsed,
 				scope: searchScope,
 				// An account scope narrows the query itself, so its list pages
 				// through that account's mail rather than filtering one page.
 				account_id:
 					scope.current !== 'all' && !scope.current.startsWith('org:') ? scope.current : undefined,
-			}), mailboxes.me),
+			}), mailboxes.me, () => pinned_id),
 	);
 	onDestroy(() => {
 		for (const source of sources) source.destroy();
@@ -97,6 +111,10 @@
 	/** The personal mailbox's list: its status drives the loading state. */
 	const results = sources[0].results;
 	const listLoading = $derived(sources.some((s) => s.loading));
+	/** The rows on hand are this view's, not still the last one's. Until they are,
+	 *  nothing acts on them. */
+	const settled = $derived(sources.every((s) => s.settled));
+	const search_failed = $derived(sources.some((s) => s.failed));
 	/** The rows on screen are for an earlier search than the one typed. */
 	const searchStale = $derived(searching && (searchTerm !== queryTerm || (!!queryTerm && listLoading)));
 	/** Rows the queries matched but haven't loaded: the list grows as you near its end. */
@@ -109,21 +127,38 @@
 		for (const source of sources) if (source.remaining) source.loadAll();
 	}
 
-	// Apply the optimistic action overlay (hidden threads + flag patches), then
-	// the client-only yazi filter over the loaded docs.
+	/** The folder every listed row has to be in; undefined for lists that span
+	 *  folders (Starred, Drafts, an all-mail search). */
+	const list_folder = $derived(
+		showing_search
+			? (parsed.folder ?? (searchScope === 'folder' ? folderOfView(view) : undefined))
+			: view === 'drafts'
+				? undefined
+				: folderOfView(view),
+	);
+	/** Whether an action has already taken the thread out of this list. */
+	function hasLeft(id: string): boolean {
+		if (actions.isRemoved(id)) return true;
+		const patch = actions.patchFor(id);
+		if (!patch) return false;
+		if (view === 'drafts' && !showing_search && patch.draft_by) {
+			return !patch.draft_by.includes(mailboxes.me);
+		}
+		return !!list_folder && patch.folder !== undefined && patch.folder !== list_folder;
+	}
+
+	// Apply the optimistic action overlay (threads that moved away + flag patches),
+	// then the client-only yazi filter over the loaded docs.
 	const docs = $derived.by(() => {
 		for (const source of sources) {
 			mailboxes.noteThreads(source.mailbox, source.threads.map((t) => String(t.id)));
 		}
-		const order = viewToQuery(searching && queryTerm && searchScope === 'all' ? 'search' : view)
+		const order = viewToQuery(showing_search && searchScope === 'all' ? 'search' : view)
 			.order?.[0];
 		let all = mergeThreads(sources, order);
 		all = all
-			.filter((t) => !actions.isRemoved(String(t.id)))
-			.map((t) => {
-				const patch = actions.patchFor(String(t.id));
-				return patch ? ({ ...t, ...patch } as Thread) : t;
-			})
+			.filter((t) => !hasLeft(String(t.id)))
+			.map(withOverlay)
 			// Scope filter (all mail / one account / one team / its Mine & Unassigned).
 			// After the overlay, so assigning a thread moves it out of Unassigned at once.
 			.filter((t) => {
@@ -142,6 +177,11 @@
 		);
 	});
 
+	function withOverlay(t: Thread): Thread {
+		const patch = actions.patchFor(String(t.id));
+		return patch ? ({ ...t, ...patch } as Thread) : t;
+	}
+
 	// --- selection / cursor / open ---
 	let cursor = $state(0);
 	let selected = $state<Set<string>>(new Set());
@@ -158,6 +198,21 @@
 	/** Rows that fit the list viewport (set by ThreadList) — drives PageUp/Down. */
 	let listRows = $state(12);
 	let openId = $state<string | null>(null);
+	/** The conversation in the reader. The list may not have it: a link opened it,
+	 *  or it was filed on another device while it was being read. */
+	const openThread = $derived.by((): Thread | null => {
+		if (!openId) return null;
+		const listed = docs.find((d) => String(d.id) === openId);
+		if (listed) return listed;
+		const row = sources
+			.find((s) => s.mailbox === mailboxes.forThread(openId))
+			?.pinnedThread(openId);
+		return row && !actions.isRemoved(openId) ? withOverlay(row) : null;
+	});
+	$effect(() => {
+		pinned_id =
+			openId && settled && !docs.some((d) => String(d.id) === openId) ? openId : null;
+	});
 	/** Set when a deep-link (?t=) opened a thread before the list loaded — once the
 	 *  docs arrive we snap the cursor onto it so the instant preview header agrees
 	 *  with the thread the reader is showing. */
@@ -259,6 +314,10 @@
 			const i = docs.findIndex((d) => String(d.id) === id);
 			if (i >= 0) {
 				cursor = i;
+				// Rows that arrive after this (another mailbox's) don't slide it off.
+				anchorKey = listKey;
+				anchorId = id;
+				anchorDocs = docs;
 				deepLinkPending = false;
 				return;
 			}
@@ -313,9 +372,15 @@
 	// effect on the page — the deep-linked reader sat on its skeleton forever.
 	// Gate on router-ready instead; the effect re-runs when the flag flips.
 	let routerReady = $state(false);
-	afterNavigate(() => (routerReady = true));
+	afterNavigate((navigation) => {
+		routerReady = true;
+		// Clicking the folder you're already in closes the search over it.
+		if (navigation.type === 'link' && searching) endSearch();
+	});
 	$effect(() => {
 		const id = openId;
+		// Opening a folder drops `t` from the URL, even when the same thread stays open.
+		void view;
 		if (!routerReady || typeof history === 'undefined') return;
 		untrack(() => {
 			// Only touch history when something actually changes.
@@ -370,7 +435,7 @@
 	// The cursor names a thread, not a row number: when rows arrive above it (new
 	// mail, a stale first page replaced by the real one) or the list re-sorts, it
 	// stays on the thread it was on. A new view or search starts fresh.
-	const listKey = $derived(JSON.stringify([view, searching && queryTerm, searchScope, scope.current]));
+	const listKey = $derived(JSON.stringify([view, showing_search && queryTerm, searchScope, scope.current]));
 	let anchorKey = '';
 	let anchorId: string | null = null;
 	let anchorDocs: Thread[] | null = null;
@@ -378,14 +443,27 @@
 		const list = docs;
 		const at = cursor;
 		const key = listKey;
-		const loading = listLoading;
+		const loading = listLoading || !settled;
 		untrack(() => {
 			if (key !== anchorKey) {
 				anchorKey = key;
 				anchorId = null;
 			}
-			if (loading) return;
 			const here = list[at] ? String(list[at].id) : null;
+			if (loading) {
+				if (!anchorId) return;
+				// Same rows: the cursor itself moved. Other rows: follow the thread,
+				// if this part of the list has it yet.
+				if (list === anchorDocs) {
+					anchorId = here;
+					return;
+				}
+				const i = list.findIndex((d) => String(d.id) === anchorId);
+				if (i < 0) return;
+				anchorDocs = list;
+				cursor = i;
+				return;
+			}
 			if (list !== anchorDocs && anchorId && here !== anchorId) {
 				const i = list.findIndex((d) => String(d.id) === anchorId);
 				if (i >= 0) {
@@ -456,8 +534,16 @@
 	let holdTimer: ReturnType<typeof setTimeout> | null = null;
 	let releaseTimer: ReturnType<typeof setTimeout> | null = null;
 
+	/** The last row seen for each slot's thread: the one on screen can leave the
+	 *  list (it was archived, the folder changed) before the next one is ready. */
+	const last_rows = new Map<string, Thread>();
 	function slotThread(id: string | null): Thread | null {
-		return id ? (docs.find((d) => String(d.id) === id) ?? null) : null;
+		if (!id) return null;
+		const row = docs.find((d) => String(d.id) === id) ?? (id === openId ? openThread : null);
+		if (!row) return last_rows.get(id) ?? null;
+		if (last_rows.size > 20) last_rows.clear();
+		last_rows.set(id, row);
+		return row;
 	}
 	function showSlot(i: 0 | 1) {
 		if (holdTimer) clearTimeout(holdTimer);
@@ -562,7 +648,15 @@
 	function commit(id: string | null) {
 		clearCommit();
 		newMessage = null;
+		awaiting_top = false;
 		openId = id;
+	}
+	/** The thread an action, a reply or a copy is about: what the reader shows,
+	 *  or the row the cursor just moved to if the reader hasn't followed yet. */
+	function currentThread(): Thread | null {
+		if (!settled) return null;
+		if (commitTimer) return docs[cursor] ?? null;
+		return openThread ?? docs[cursor] ?? null;
 	}
 	// A reply belongs to its conversation: opening another one lets it go (its
 	// composer saves the draft, which the reader shows again when you come back).
@@ -586,7 +680,7 @@
 	function previewCursor() {
 		// No preview pane on mobile — the reader is a separate screen, so cursor
 		// moves (taps, checkbox touches, post-action advances) must never open it.
-		if (isMobile.current) return;
+		if (isMobile.current || !settled) return;
 		if (!docs.length) return;
 		const t = docs[cursor];
 		if (!t) return;
@@ -598,6 +692,7 @@
 		clearCommit();
 		newMessage = null;
 		autoOpened = null;
+		awaiting_top = false;
 		warmAround(cursor);
 		if (isWarm(id, resolvedScheme(), mailboxes.forThread(id).org)) {
 			openId = id;
@@ -608,15 +703,6 @@
 			openId = id;
 		}, PREVIEW_SETTLE_MS);
 	}
-	// Auto preview: whenever a view's list (first) becomes available — boot AND
-	// every folder switch — commit the cursor thread as a preview. Without the
-	// per-view reset this only ran once, so switching folders left the reader on
-	// the new first email's skeleton forever (previewCursor() only runs on cursor
-	// MOVES). Within a view it stays one-shot: a null openId after boot is a
-	// deliberate state (Escape closes the reader) and must stay closed.
-	// The reader only marks-read once the list or reading pane holds focus, so
-	// browsing folders from the rail never silently reads mail.
-	let previewedView: string | null = null;
 	/** A thread the app opened on its own (the top row of a freshly loaded view,
 	 *  or the thread a reload restored). It stays unread until you engage with
 	 *  it: move to it, open it, or step into the reader. */
@@ -627,35 +713,61 @@
 			if (autoOpened && autoOpened !== id) autoOpened = null;
 		});
 	});
+	// Auto preview: when a list first shows (boot, a folder or account switch, the
+	// end of a search), the reader follows it to its top row. The thread that was
+	// open stays on screen until then. Within a list this is one-shot: a null
+	// openId after that is a deliberate state (Escape closes the reader) and must
+	// stay closed. The reader only marks-read once the list or reading pane holds
+	// focus, so browsing folders from the rail never silently reads mail.
+	const place = $derived(JSON.stringify([view, scope.current, showing_search]));
+	let shown_place: string | null = null;
+	/** The list changed under the reader, and the reader hasn't followed yet. */
+	let awaiting_top = false;
+	let last_place = untrack(() => place);
+	let last_view = untrack(() => view);
 	$effect(() => {
+		const at = place;
 		const v = view;
 		untrack(() => {
-			if (previewedView === null || previewedView === v) return;
-			// Folder switched: drop the previous folder's open thread and cursor so
-			// the new folder previews from its top row.
-			previewedView = null;
+			if (at === last_place) return;
+			last_place = at;
+			clearCommit();
+			awaiting_top = true;
+			if (v === last_view) return;
+			// Another folder: start from its top row, with no search left over.
+			last_view = v;
 			cursor = 0;
-			selected = new Set();
-			anchor = null;
-			commit(null);
+			clearSelection();
+			newMessage = null;
+			endSearch();
+			endFilter();
+			if (isMobile.current) openId = null;
 		});
 	});
 	$effect(() => {
-		const v = view;
-		// While the search is (re)running, `docs` can still be the PREVIOUS
-		// folder's rows for a beat — committing one of those would preview the
-		// wrong thread, so wait until the new query settles.
-		if (listLoading || !docs.length) return;
+		const at = place;
+		if (!settled || (!docs.length && (listLoading || !db.synced))) return;
 		untrack(() => {
-			if (previewedView === v) return;
-			previewedView = v;
+			if (shown_place === at) return;
+			const first = shown_place === null;
+			const same_view = !first && (JSON.parse(shown_place!) as [string])[0] === view;
+			shown_place = at;
 			// A new message already in the reader (a mailto: link, a share, `c`
 			// before the list loaded) keeps it.
-			if (isMobile.current || openId || deepLinkPending || newMessage) return;
+			if (isMobile.current || deepLinkPending || newMessage) return;
+			if (first ? !!openId : !awaiting_top) return;
+			// Results come in while you type; Enter or a click steps into them.
+			if (showing_search) return;
+			// Back from a search or a scope that still has the open thread: stay on it.
+			const open = same_view ? docs.findIndex((d) => String(d.id) === openId) : -1;
+			if (open >= 0) {
+				cursor = open;
+				awaiting_top = false;
+				return;
+			}
 			const t = docs[cursor] ?? docs[0];
-			if (!t) return;
-			commit(String(t.id));
-			autoOpened = String(t.id);
+			commit(t ? String(t.id) : null);
+			autoOpened = openId;
 		});
 	});
 
@@ -722,6 +834,12 @@
 	function moveLine(dir: -1 | 1) {
 		if (!docs.length) return;
 		const n = docs.length;
+		// The thread being read left the list (filed on another device): the cursor
+		// is already on the one that took its place, so go there, not past it.
+		if (!isMobile.current && dir > 0 && openId && !commitTimer && !docs.some((d) => String(d.id) === openId)) {
+			anchor = null;
+			return previewCursor();
+		}
 		if (dir > 0 && cursor === n - 1 && unloaded) return loadMore();
 		if (dir < 0 && cursor === 0 && unloaded) return toEnd(false);
 		cursor = (((cursor + dir) % n) + n) % n;
@@ -825,6 +943,15 @@
 		previewCursor();
 	}
 
+	/** Shift+click: select from the row the cursor was on (or the one last picked
+	 *  with Ctrl) through to this one. */
+	function selectTo(i: number) {
+		if (anchor === null) beginGesture('select');
+		rangeMode = 'select';
+		focus.set('list');
+		extendTo(i);
+	}
+
 	/** The dispatcher behind every arrow / page / home-end motion. In the reading
 	 *  pane a motion scrolls the message; in the list it moves the cursor, and
 	 *  when `extend` is set it grows the selection as it goes. */
@@ -887,12 +1014,11 @@
 	function openCursor() {
 		// Enter (and l/→) confirm a pending delete first — "D then Enter" is fast.
 		if (confirmingDelete) {
-			confirmingDelete = false;
-			void act('delete');
+			confirmDelete();
 			return;
 		}
 		const t = docs[cursor];
-		if (!t) return;
+		if (!t || !settled) return;
 		commit(String(t.id));
 		autoOpened = null;
 		// In Drafts, opening means writing: the draft is right there in the reader.
@@ -901,16 +1027,30 @@
 	// D → confirm-modal defaulting to Yes (Enter confirms, Esc cancels) — never
 	// hard-delete on a single keystroke (Gmail-scope caveat).
 	function askDelete() {
+		// In Drafts a row is the draft, not the conversation it answers.
+		if (view === 'drafts' && !showing_search) return act('trash');
 		if (targets().length) confirmingDelete = true;
 	}
+	function confirmDelete() {
+		confirmingDelete = false;
+		act('delete');
+	}
 
-	// v / m → move picker. e → unsubscribe from the cursor thread's sender.
+	/** On a phone the reader covers the list, and a conversation left open would be
+	 *  read again at once: marking it unread goes back to the list. */
+	function markUnreadAndLeave() {
+		void act('unread');
+		commit(null);
+		focus.set('list');
+	}
+
+	// v / m → move picker. U → unsubscribe from the current thread's sender.
 	function openMove() {
 		if (targets().length) moving = true;
 	}
-	async function moveTo(folder: string) {
+	function moveTo(folder: string) {
 		moving = false;
-		await act('move', { folder });
+		act('move', { folder });
 	}
 
 	// z → snooze chord menu. The thread hides in Snoozed and the server's wake
@@ -928,17 +1068,18 @@
 		snoozeAnchor = anchor;
 		if (targets().length) snoozing = true;
 	}
-	async function snoozeUntil(at: number) {
+	function snoozeUntil(at: number) {
 		snoozing = false;
-		await act('snooze', { snooze_until: at });
+		act('snooze', { snooze_until: at });
 	}
 	async function unsubscribeCursor() {
-		const t = docs[cursor];
+		const t = currentThread();
 		if (!t) return;
 		const m = await latestMessage(String(t.id));
 		if (!m) return;
 		// unsubscribe_task is indexed by sender_domain (message_id isn't searchable).
-		const domain = (m.from?.email ?? '').split('@')[1]?.toLowerCase();
+		const sender = m.from?.email ?? parseParticipantText(m.from_text)[0]?.email ?? '';
+		const domain = sender.split('@')[1]?.toLowerCase();
 		if (!domain) return toast('No unsubscribe option for this sender.');
 		const mb = mailboxes.forThread(String(t.id));
 		try {
@@ -994,23 +1135,19 @@
 		extendTo(cursor + delta);
 	}
 
-	/** The threads an action targets: the selection, or the cursor thread. */
+	/** The threads an action targets: the selection, or the current thread. On a
+	 *  phone the open reader covers the list, so its actions are about what it
+	 *  shows, whatever is selected behind it. */
 	function targets(): Thread[] {
-		if (selected.size) return docs.filter((t) => selected.has(String(t.id)));
-		const t = docs[cursor];
+		if (!settled) return [];
+		if (selected.size && !(isMobile.current && openId)) {
+			return docs.filter((t) => selected.has(String(t.id)));
+		}
+		const t = currentThread();
 		return t ? [t] : [];
 	}
 
 	// --- yank (y-chord): copy things about the current conversation ---
-	// Targets what the reader shows (openId), falling back to the list cursor —
-	// so it works identically from the middle pane and the reading pane.
-	function yankThread(): Thread | null {
-		return (
-			(openId ? (docs.find((d) => String(d.id) === openId) as Thread | undefined) : undefined) ??
-			(docs[cursor] as Thread | undefined) ??
-			null
-		);
-	}
 	/** Latest inbound message of the yank target from the reader's loaded docs. */
 	function yankMessage(t: Thread): Message | null {
 		const loaded = openMessages.filter((m) => String(m.thread_id) === String(t.id) && !m.is_draft);
@@ -1118,7 +1255,7 @@
 		);
 	}
 	function yank(kind: 'sender' | 'subject' | 'body' | 'attachment' | 'link'): void {
-		const t = yankThread();
+		const t = currentThread();
 		if (!t) {
 			toast('No conversation selected.');
 			return;
@@ -1157,6 +1294,28 @@
 			return null;
 		}
 	}
+	/** A message's full body, as editor blocks, and every file it came with. */
+	async function wholeMessage(m: Message, mb: Mailbox) {
+		const org = mb.kind === 'team' ? mb.org_id : undefined;
+		const files = mb.db.list('attachment', {
+			where: { message_id: { eq: String(m.id) } },
+			limit: 50,
+			sparse: false,
+		} as never);
+		const [res, rows] = await Promise.all([
+			fetch(bodyUrl(String(m.id), resolvedScheme(), org)),
+			files.load() as unknown as Promise<{ hits?: Array<{ document?: StoredFile }> }>,
+		]).finally(() => files.destroy());
+		if (!res.ok) throw new Error('body unavailable');
+		const page = new DOMParser().parseFromString(await res.text(), 'text/html');
+		const blocks = htmlToBlocks(page.body);
+		const attachments = storedFiles(rows.hits);
+		return {
+			missing: Math.max(0, (m.attachment_count ?? 0) - attachments.length),
+			blocks: blocks.length ? blocks : (textToDoc(m.text_excerpt ?? '').content ?? []),
+			attachments,
+		};
+	}
 	async function latestMessage(threadId: string): Promise<Message | null> {
 		try {
 			const res = await mailboxes
@@ -1191,10 +1350,7 @@
 		}
 	}
 	async function reply(kind: 'reply' | 'reply_all' | 'forward', message_id?: string) {
-		// Target the thread actually on screen in the reader (openId) — the reading
-		// pane's Reply/Forward buttons act on what's open, and a deep-link or a
-		// re-sorted list can leave the cursor pointing elsewhere.
-		const t = docs.find((d) => String(d.id) === openId) ?? docs[cursor];
+		const t = message_id ? openThread : currentThread();
 		if (!t) return;
 		// Already writing here: go back to that draft rather than starting another.
 		const mb = mailboxes.forThread(String(t.id));
@@ -1254,19 +1410,36 @@
 			...scope.selfEmails,
 			...(m.identity_email ? [m.identity_email] : []),
 		];
-		// Quoted history (from the excerpt available client-side), collapsed under a
-		// blockquote the user types above.
-		const quoted = buildQuoteDoc({ from: src.from, date: m.date, text: m.text_excerpt ?? '' });
 		let init: ComposeInit;
 		if (kind === 'forward') {
+			// A forward is the whole message with its files, or nothing: an excerpt
+			// that looks complete would go out missing half of what was said.
+			const original = full && (await wholeMessage(full, mb).catch(() => null));
+			if (!original) {
+				toast('Couldn’t load the whole message to forward. Check your connection and try again.');
+				return;
+			}
+			if (original.missing) {
+				toast(
+					`${original.missing} of this message’s attachments couldn’t be loaded and won’t be forwarded.`,
+					{ duration: 10_000 },
+				);
+			}
 			init = {
 				kind,
 				subject: replySubject(m.subject ?? t.subject ?? '', 'forward'),
 				identity_id: identity?.id,
-				bodyDoc: quoted,
+				bodyDoc: buildForwardDoc(
+					{ ...src, date: m.date, subject: m.subject ?? undefined },
+					original.blocks,
+				),
+				attachments: original.attachments,
 				thread_id: String(t.id),
 			};
 		} else {
+			// Quoted history (from the excerpt available client-side), collapsed under a
+			// blockquote the user types above.
+			const quoted = buildQuoteDoc({ from: src.from, date: m.date, text: m.text_excerpt ?? '' });
 			const recipients = replyRecipients(src, selfEmails, kind === 'reply_all');
 			init = {
 				kind,
@@ -1310,10 +1483,12 @@
 	}
 	/** `C`: write a note on the open conversation (shared in a team, private otherwise). */
 	function focusNote() {
-		if (!openId) {
+		const t = currentThread();
+		if (!t) {
 			toast('Open a conversation first.');
 			return;
 		}
+		if (openId !== String(t.id)) commit(String(t.id));
 		requestFocus('note');
 	}
 
@@ -1331,22 +1506,18 @@
 			void import('#lib/components/Compose.svelte').then((m) => (NewCompose = m.default));
 	});
 
-	/** The thread currently shown in the reader (for the Archive/Unarchive toggle). */
-	const openThread = $derived(docs.find((d) => String(d.id) === openId) ?? null);
-
 	// `a` toggles: archive from anywhere, but un-archive (back to inbox) when the
 	// target already lives in the archive — so the same key does the sensible
 	// thing in the Archive folder (mirrors the reader's Archive/Unarchive button).
 	function toggleArchive() {
-		const t = targets()[0];
-		if (t && (t.folder as string) === 'archive') void act('move', { folder: 'inbox' });
-		else void act('archive');
+		if (targets()[0]?.folder === 'archive') act('move', { folder: 'inbox' });
+		else act('archive');
 	}
 
 	// The inbox-zero ceremony triggers only when an ACTION empties the inbox in
 	// this session — a cold-loaded empty inbox stays quiet. The action marks its
 	// intent; the ceremony arms when the list actually reaches zero (the row
-	// exit + local reindex land asynchronously after apply()).
+	// exit lands after apply()).
 	let clearedByAction = $state(false);
 	let pendingClear = 0;
 	$effect(() => {
@@ -1371,8 +1542,7 @@
 	/** Where focus should land after a removal: the cursor thread itself when it
 	 *  survives the action (its index just shifts up), otherwise the next
 	 *  surviving thread below the cursor (falling back to the nearest one above).
-	 *  Computed BEFORE the optimistic patch, by id — the list reindexes
-	 *  asynchronously, so an index alone would drift. */
+	 *  Computed BEFORE the rows go, by id. */
 	function postRemovalFocusId(removed: Set<string>): string | null {
 		const cur = docs[cursor];
 		if (cur && !removed.has(String(cur.id))) return String(cur.id);
@@ -1386,55 +1556,44 @@
 		}
 		return null;
 	}
-	/** A focus re-anchor waiting for the removed rows to actually leave `docs`. */
-	let pendingFocus = $state<{ id: string | null; removed: Set<string>; at: number } | null>(null);
-	$effect(() => {
-		void docs;
-		untrack(() => {
-			if (!pendingFocus) return;
-			const { id, removed, at } = pendingFocus;
-			// Expire instead of pinning forever — a rolled-back action leaves the
-			// "removed" rows in place, and later list changes (new mail) must not
-			// yank the cursor back to a stale anchor.
-			if (Date.now() - at > 3000) {
-				pendingFocus = null;
-				return;
-			}
-			if (id) {
-				const i = docs.findIndex((d) => String(d.id) === id);
-				if (i >= 0) cursor = i;
-			}
-			// Done once the acted-on rows have left the list.
-			if (!docs.some((d) => removed.has(String(d.id)))) pendingFocus = null;
-		});
-	});
-
+	/**
+	 * Do something to the target threads (or the ones given) and move on. The rows
+	 * leave the list right here, so the cursor and the reader go to the next thread
+	 * in the same keypress; the server hears about it in the background.
+	 */
 	async function act(
 		action: ThreadActionName,
-		opts: { folder?: string; snooze_until?: number; animate?: boolean } = {},
+		opts: { folder?: string; snooze_until?: number; animate?: boolean; threads?: Thread[] } = {},
 	) {
-		const ts = targets();
+		const { threads, ...rest } = opts;
+		const ts = threads ?? targets();
 		if (!ts.length) return;
-		const isOut = ['archive', 'trash', 'delete', 'spam', 'move', 'snooze'].includes(action);
-		const removedIds = new Set(ts.map((t) => String(t.id)));
-		const focusId = isOut ? postRemovalFocusId(removedIds) : null;
-		const willClear = isOut && view === 'inbox' && ts.length >= docs.length;
-		if (willClear) pendingClear = Date.now();
-		await actions.apply(ts, action, opts);
-		clearSelection();
-		// Keep focus anchored: same thread if it survived, else the next in the list.
-		if (isOut) {
-			const removedOpen = !!openId && ts.some((t) => String(t.id) === openId);
-			pendingFocus = { id: focusId, removed: removedIds, at: Date.now() };
-			const i = focusId ? docs.findIndex((d) => String(d.id) === focusId) : -1;
-			cursor = i >= 0 ? i : Math.min(cursor, Math.max(0, docs.length - 1));
-			// If the thread being read was archived/trashed, slide the reader onto the
-			// thread now under the cursor (previewed instantly, body settles in) rather
-			// than dropping to an empty pane.
-			if (removedOpen) {
-				commit(null);
-				previewCursor();
-			}
+		// A row in Drafts is the draft: getting rid of it leaves the conversation
+		// it answers where it is.
+		if ((action === 'trash' || action === 'delete') && view === 'drafts' && !showing_search) {
+			action = 'discard';
+		}
+		const isOut = ['archive', 'trash', 'delete', 'spam', 'move', 'snooze', 'discard'].includes(
+			action,
+		);
+		const removed = new Set(ts.map((t) => String(t.id)));
+		const next_id = postRemovalFocusId(removed);
+		if (isOut && view === 'inbox' && ts.length >= docs.length) pendingClear = Date.now();
+		const applied = actions.apply(ts, action, rest);
+		if (opts.animate) await applied;
+		if (!threads) clearSelection();
+		if (!isOut) return;
+
+		const was_open = !!openId && removed.has(openId);
+		const i = next_id ? docs.findIndex((d) => String(d.id) === next_id) : -1;
+		cursor = i >= 0 ? i : clamp(cursor);
+		anchorId = docs[cursor] ? String(docs[cursor].id) : null;
+		// The reader stays on a thread that wasn't part of this, and steps to the
+		// cursor's when it was. A phone goes back to the list.
+		if (isMobile.current || !docs.length) {
+			if (was_open) commit(null);
+		} else if (was_open || (commitTimer && docs[cursor])) {
+			previewCursor();
 		}
 	}
 
@@ -1450,14 +1609,37 @@
 	async function startSearch() {
 		searching = true;
 		await tick();
-		searchbarEl?.querySelector('input')?.focus();
+		searchbarEl?.querySelector('input')?.select();
 	}
 	function endSearch() {
 		searching = false;
 		searchTerm = '';
 	}
+	/** Enter pressed: step into the results as soon as they answer what was typed. */
+	let entering_results = $state(false);
+	function enterResults() {
+		queryTerm = searchTerm;
+		entering_results = !!searchTerm;
+		searchbarEl?.querySelector('input')?.blur();
+		focus.set('list');
+	}
+	$effect(() => {
+		if (!entering_results || searchStale || !settled) return;
+		untrack(() => {
+			entering_results = false;
+			cursor = 0;
+			previewCursor();
+		});
+	});
 	function onSearchKeydown(e: KeyboardEvent) {
 		if (e.key === 'Escape') endSearch();
+		else if (e.key === 'Enter' || e.key === 'ArrowDown') {
+			// Not from the scope button, which these keys press or leave alone.
+			if (!(e.target instanceof HTMLInputElement)) return;
+			e.preventDefault();
+			e.stopPropagation();
+			enterResults();
+		}
 		else if (e.key === 'Tab') {
 			e.preventDefault();
 			searchScope = searchScope === 'folder' ? 'all' : 'folder';
@@ -1542,7 +1724,8 @@
 			{ keys: 'v', description: 'Move to…', group: 'Actions', context: 'list', handler: openMove },
 			{ keys: 'm', description: 'Move to…', group: 'Actions', context: 'list', handler: openMove },
 			{ keys: 'z', description: 'Snooze… (z z default, z 1–7 presets, z 7 until they reply)', group: 'Actions', context: 'list', handler: () => openSnooze() },
-			{ keys: 'e', description: 'Unsubscribe', group: 'Actions', context: 'list', handler: () => void unsubscribeCursor() },
+			{ keys: 'e', description: 'Archive / Unarchive', group: 'Actions', context: 'list', handler: toggleArchive },
+			{ keys: 'U', description: 'Unsubscribe', group: 'Actions', context: 'list', handler: () => void unsubscribeCursor() },
 			{ keys: 'A', description: 'Assign to me / unassign (team)', group: 'Team', context: 'list', handler: toggleAssignMe },
 			{ keys: 'C', description: 'Add a note (shared in a team)', group: 'Actions', context: 'list', handler: focusNote },
 			{ keys: 'r', description: 'Reply', group: 'Actions', context: 'list', handler: () => reply('reply') },
@@ -1596,7 +1779,7 @@
 					class="findbar-input"
 					placeholder="Search {searchScope === 'all' ? 'all mail' : title}…" />
 				<button class="scope" onclick={() => (searchScope = searchScope === 'folder' ? 'all' : 'folder')}>
-					<kbd>Tab</kbd>
+					<kbd class="d-only">Tab</kbd>
 					{searchScope === 'all' ? 'All mail' : 'This folder'}
 				</button>
 			</div>
@@ -1663,26 +1846,28 @@
 	{/if}
 
 	{#if confirmingDelete}
-		<div class="bar danger" role="alertdialog" aria-label="Confirm delete">
+		<div class="bar danger" class:over-reader={!!openId} role="alertdialog" aria-label="Confirm delete">
 			<span class="bar-msg">Delete {targets().length} forever? This can't be undone.</span>
-			<Button size="0" error onclick={() => { confirmingDelete = false; act('delete'); }}><kbd>↵</kbd> Delete</Button>
-			<Button size="0" transparent onclick={() => (confirmingDelete = false)}><kbd>Esc</kbd></Button>
+			<Button size="0" error onclick={confirmDelete}><kbd class="d-only">↵</kbd> Delete</Button>
+			<Button size="0" transparent onclick={() => (confirmingDelete = false)}
+				><kbd class="d-only">Esc</kbd><span class="m-only">Cancel</span></Button>
 		</div>
 	{/if}
 	{#if moving}
-		<div class="bar" role="menu" aria-label="Move to folder">
+		<div class="bar move" class:over-reader={!!openId} role="menu" aria-label="Move to folder">
 			<span class="bar-msg">Move {targets().length} to</span>
 			{#each MOVE_FOLDERS as f}
-				<Button size="0" outline class="cap" onclick={() => moveTo(f)}>{f}</Button>
+				<Button size="0" outline onclick={() => moveTo(f)}>{f[0].toUpperCase() + f.slice(1)}</Button>
 			{/each}
-			<Button size="0" transparent onclick={() => (moving = false)}><kbd>Esc</kbd></Button>
+			<Button size="0" transparent class="bar-cancel" onclick={() => (moving = false)}
+				><kbd class="d-only">Esc</kbd><span class="m-only">Cancel</span></Button>
 		</div>
 	{/if}
 	{#if snoozing}
 		<SnoozeChordMenu
 			count={targets().length}
 			anchor={snoozeAnchor}
-			onPick={(at) => void snoozeUntil(at)}
+			onPick={snoozeUntil}
 			onClose={() => (snoozing = false)} />
 	{/if}
 
@@ -1692,7 +1877,8 @@
 			{cursor}
 			{selected}
 			{density}
-			{view}
+			view={showing_search ? 'search' : view}
+			failed={search_failed}
 			celebrate={clearedByAction}
 			hasDraft={(t) => ((t.draft_by as string[] | null | undefined) ?? []).includes(mailboxes.me)}
 			assigneeOf={(t) => {
@@ -1700,7 +1886,7 @@
 				return mb.kind === 'team' ? mailboxes.nameOf(mb, t.assignee_id) : undefined;
 			}}
 			leaving={actions.leaving}
-			loading={results.status === 'loading' || (docs.length === 0 && !db.synced)}
+			loading={results.status === 'loading' || (docs.length === 0 && (!settled || searchStale || !db.synced))}
 			onOpen={(i) => {
 				cursor = i;
 				// A click opens the thread but the keyboard stays in the list (the
@@ -1717,6 +1903,7 @@
 				cursor = i;
 				toggleSelect();
 			}}
+			onSelectTo={selectTo}
 			onRows={(n) => (listRows = n)}
 			onNearEnd={() => {
 				if (unloaded && !listLoading) loadMore();
@@ -1728,17 +1915,20 @@
 				toggleSelect();
 			}}
 			onSwipe={(i, dir) => {
-				cursor = i;
-				anchor = null;
+				const t = docs[i];
+				if (!t) return;
 				// Swipes earn the exit slide (the gesture set the row in motion);
 				// keyboard/toolbar actions skip it so the next thread appears instantly.
-				void act(dir === 'archive' ? 'archive' : readTarget(), { animate: true });
+				const opts = { animate: true, threads: [t] };
+				if (dir === 'read') void act((t.unread_count ?? 0) > 0 ? 'read' : 'unread', opts);
+				else if (t.folder === 'archive') void act('move', { ...opts, folder: 'inbox' });
+				else void act('archive', opts);
 			}} />
 	</div>
 </section>
 
 <div
-	class="reading-pane pane"
+	class="reading-pane pane quiet-scroll"
 	class:active={focus.is('reading')}
 	class:mobile-open={!!openId}
 	bind:this={readingEl}
@@ -1803,7 +1993,8 @@
 	{/each}
 </div>
 
-<!-- Mobile reader action bar: thumb-reachable stand-ins for r/R/w/a/d and [/]. -->
+<!-- Mobile reader action bar: thumb-reachable stand-ins for r/R/w/a/d and [/],
+     with the rest of the desktop toolbar behind ⋯. -->
 {#if openId}
 	<div class="reader-bar" role="toolbar" aria-label="Conversation actions">
 		<button class="iconbtn" onclick={() => stepThread(-1)} aria-label="Previous conversation">
@@ -1824,6 +2015,31 @@
 		<button class="iconbtn" onclick={() => act('trash')} aria-label="Trash">
 			<Icon name="trash" size={22} />
 		</button>
+		<Button
+			icon
+			transparent
+			class="reader-more"
+			aria-label="More actions"
+			popover_placement="top-end"
+			popover_close_on_inside_click>
+			<Icon name="more-horizontal" size={22} />
+			{#snippet menu()}
+				<List>
+					<ListItem onclick={() => openSnooze()}>
+						<span class="more-row"><Icon name="clock" size={18} />Snooze</span>
+					</ListItem>
+					<ListItem onclick={openMove}>
+						<span class="more-row"><Icon name="folder-input" size={18} />Move to…</span>
+					</ListItem>
+					<ListItem onclick={markUnreadAndLeave}>
+						<span class="more-row"><Icon name="mail" size={18} />Mark unread</span>
+					</ListItem>
+					<ListItem onclick={() => act('spam')}>
+						<span class="more-row"><Icon name="ban" size={18} />Report spam</span>
+					</ListItem>
+				</List>
+			{/snippet}
+		</Button>
 		<button class="iconbtn" onclick={() => stepThread(1)} aria-label="Next conversation">
 			<Icon name="chevron-right" size={22} />
 		</button>
@@ -1836,7 +2052,9 @@
 	   stay calm. --- */
 	.pane {
 		position: relative;
-		transition: background-color var(--duration-fast, 120ms) var(--ease-out, ease);
+		transition:
+			background-color var(--duration-fast, 120ms) var(--ease-out, ease),
+			--dm-scroll-thumb 300ms;
 	}
 	.pane::before {
 		content: '';
@@ -1950,9 +2168,6 @@
 		background: var(--color-error-bg, color-mix(in oklab, var(--color-error) 12%, var(--color-bg-2)));
 		color: var(--color-error-text, inherit);
 	}
-	.bar :global(.cap) {
-		text-transform: capitalize;
-	}
 	.bar kbd {
 		font-family: var(--font-mono);
 		font-size: 0.85em;
@@ -2019,6 +2234,11 @@
 	}
 	.iconbtn:active {
 		background: var(--color-bg-3);
+	}
+	.more-row {
+		display: flex;
+		align-items: center;
+		gap: var(--space-3);
 	}
 	/* Mobile-only chrome: hidden wherever the keyboard is the interface. */
 	.m-only,
@@ -2095,6 +2315,42 @@
 			padding: 0 var(--space-2) env(safe-area-inset-bottom);
 			background: var(--color-bg-2);
 			border-top: 1px solid var(--color-border);
+			.iconbtn,
+			:global(.reader-more) {
+				flex: 0 1 42px;
+				min-width: 0;
+			}
+			:global(.button.reader-more) {
+				--color-text: var(--color-text-muted, var(--color-text-disabled));
+			}
+		}
+		/* The move and delete questions sit at the bottom, by the thumb, and over
+		   the reader when that's what they are about. */
+		.bar {
+			position: fixed;
+			inset: auto 0 0 0;
+			z-index: 140;
+			padding-bottom: calc(var(--space-2) + env(safe-area-inset-bottom));
+			border-bottom: none;
+			border-top: 1px solid var(--color-border);
+			&.over-reader {
+				bottom: calc(56px + env(safe-area-inset-bottom));
+				padding-bottom: var(--space-2);
+			}
+			/* What it does and the way out on top, the folders sharing the row under it. */
+			&.move {
+				.bar-msg {
+					order: -2;
+					flex-basis: calc(100% - 140px);
+				}
+				:global(.button) {
+					flex: 1 0 auto;
+				}
+				:global(.bar-cancel) {
+					order: -1;
+					flex: none;
+				}
+			}
 		}
 		/* iOS zooms any focused input under 16px — pin the find bars above it. */
 		.searchbar :global(.findbar-input input),

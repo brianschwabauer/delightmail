@@ -3,6 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { List, ListItem } from '@delightstack/components';
 	import Icon, { type IconName } from './Icon.svelte';
+	import PasskeyPrompt from './PasskeyPrompt.svelte';
 	import type { AuthClient } from '@delightstack/auth/client';
 	import { useScope } from '#lib/mail/scope.svelte.ts';
 	import { useFocus } from '#lib/mail/focus.svelte.ts';
@@ -46,6 +47,7 @@
 		{ id: 'filtered', label: 'AI Filtered', icon: 'sparkles' },
 		{ id: 'starred', label: 'Starred', icon: 'star' },
 		{ id: 'snoozed', label: 'Snoozed', icon: 'clock' },
+		{ id: 'outbox', label: 'Outbox', icon: 'outbox' },
 		{ id: 'scheduled', label: 'Scheduled', icon: 'send' },
 		{ id: 'archive', label: 'Archive', icon: 'archive' },
 		{ id: 'sent', label: 'Sent', icon: 'send' },
@@ -60,8 +62,10 @@
 	let showAll = $state(HIDDEN_BY_DEFAULT.has(view));
 	const FOLDERS = $derived(
 		(showAll ? ALL_FOLDERS : ALL_FOLDERS.filter((f) => !HIDDEN_BY_DEFAULT.has(f.id))).filter(
-			// Scheduled is there while something is waiting to go out.
-			(f) => f.id !== 'scheduled' || view === 'scheduled' || anyScheduled,
+			// Outbox and Scheduled are there while something is waiting in them.
+			(f) =>
+				f.id === view ||
+				((f.id !== 'scheduled' || anyScheduled) && (f.id !== 'outbox' || unsentCount > 0)),
 		),
 	);
 	$effect(() => {
@@ -81,7 +85,9 @@
 		// Unread inbox count (live). Kept cheap — a where-filtered search.
 		inboxUnread: mb.db.list('thread', { where: { folder: { eq: 'inbox' } }, limit: 200 }),
 		scheduled: mb.db.list('thread', { where: { scheduled_at: { gt: 0 } }, limit: 1 }),
+		unsent: mb.db.list('thread', { where: { outbox_at: { gt: 0 } }, limit: 100 }),
 	}));
+	const unsentCount = $derived(accountLists.reduce((n, l) => n + l.unsent.items.length, 0));
 	const anyScheduled = $derived(accountLists.some((l) => l.scheduled.items.length > 0));
 
 	// In a team, unread is per member (see team-state.ts).
@@ -226,7 +232,7 @@
 {/snippet}
 
 <nav
-	class="rail"
+	class="rail quiet-scroll"
 	class:focused={focus.is('folders')}
 	aria-label="Folders"
 	onmousedowncapture={() => focus.set('folders')}>
@@ -248,6 +254,8 @@
 				<span class="label">{f.label}</span>
 				{#if f.id === 'inbox' && unreadCount > 0}
 					<span class="count">{unreadCount}</span>
+				{:else if f.id === 'outbox' && unsentCount > 0}
+					<span class="count unsent">{unsentCount}</span>
 				{/if}
 			</ListItem>
 		{/each}
@@ -302,14 +310,17 @@
 	{/each}
 
 	<div class="spacer"></div>
-	<List type="button" dense class="rail-list">
-		<ListItem href="/settings/accounts" class="quiet" onclick={() => onNavigate?.()}>
-			<span class="glyph"><Icon name="settings" size={17} /></span><span class="label">Settings</span>
-		</ListItem>
-		<ListItem class="quiet" onclick={signOut}>
-			<span class="glyph"><Icon name="log-out" size={17} /></span><span class="label">Sign out</span>
-		</ListItem>
-	</List>
+	<div class="foot">
+		<PasskeyPrompt {auth} />
+		<List type="button" dense class="rail-list">
+			<ListItem href="/settings/accounts" class="quiet" onclick={() => onNavigate?.()}>
+				<span class="glyph"><Icon name="settings" size={17} /></span><span class="label">Settings</span>
+			</ListItem>
+			<ListItem class="quiet" onclick={signOut}>
+				<span class="glyph"><Icon name="log-out" size={17} /></span><span class="label">Sign out</span>
+			</ListItem>
+		</List>
+	</div>
 </nav>
 
 <style>
@@ -319,14 +330,16 @@
 		flex-direction: column;
 		gap: 1px;
 		padding: var(--space-2);
+		padding-bottom: var(--rail-pad-bottom, var(--space-2));
 		/* A whisper of brand in the rail so the three panes stop being gray
 		   triplets — the list stays neutral, the reader stays paper. */
-		background: color-mix(in oklab, var(--color-primary) 6%, var(--color-bg-2));
+		--rail-bg: color-mix(in oklab, var(--color-primary) 6%, var(--color-bg-2));
+		background: var(--rail-bg);
 		border-right: 1px solid var(--color-border);
 		overflow-y: auto;
 	}
 	.rail.focused {
-		background: var(--dm-focus-tint);
+		--rail-bg: var(--dm-focus-tint);
 	}
 	.rail.focused::before {
 		content: '';
@@ -428,6 +441,10 @@
 		padding: 0 7px;
 		border-radius: var(--radius-cap, 99px);
 	}
+	.count.unsent {
+		color: var(--color-error);
+		background: oklch(from var(--color-error) l c h / 0.14);
+	}
 	.section {
 		margin-top: var(--space-3);
 		padding: 0 var(--space-2) 4px;
@@ -448,5 +465,52 @@
 	.spacer {
 		flex: 1;
 		min-height: var(--space-4);
+	}
+	/* Settings stays in reach on a short window: the folders scroll away under it. */
+	.foot {
+		position: sticky;
+		z-index: 1;
+		bottom: 0;
+		/* Its own box around the list's margins, which the rows would show through. */
+		display: flow-root;
+		background: var(--rail-bg);
+		&::before,
+		&::after {
+			content: '';
+			position: absolute;
+			inset-inline: 0;
+			pointer-events: none;
+		}
+		/* Rows fade out just above it, and don't show again in the padding below. */
+		&::before {
+			bottom: 100%;
+			height: var(--space-4);
+			background: linear-gradient(
+				to top,
+				oklch(from var(--rail-bg) l c h / 1) 0%,
+				oklch(from var(--rail-bg) l c h / 0.98) 8.3%,
+				oklch(from var(--rail-bg) l c h / 0.926) 16.7%,
+				oklch(from var(--rail-bg) l c h / 0.844) 25%,
+				oklch(from var(--rail-bg) l c h / 0.741) 33.3%,
+				oklch(from var(--rail-bg) l c h / 0.624) 41.7%,
+				oklch(from var(--rail-bg) l c h / 0.5) 50%,
+				oklch(from var(--rail-bg) l c h / 0.376) 58.3%,
+				oklch(from var(--rail-bg) l c h / 0.259) 66.7%,
+				oklch(from var(--rail-bg) l c h / 0.156) 75%,
+				oklch(from var(--rail-bg) l c h / 0.074) 83.3%,
+				oklch(from var(--rail-bg) l c h / 0.02) 91.7%,
+				oklch(from var(--rail-bg) l c h / 0) 100%
+			);
+		}
+		&::after {
+			/* Overlaps by a pixel, or a hairline shows between the two. */
+			top: calc(100% - 1px);
+			height: calc(var(--rail-pad-bottom, var(--space-2)) + 1px);
+			background: var(--rail-bg);
+		}
+		/* A phone on its side has no height to spare for it. */
+		@media (max-height: 480px) {
+			position: static;
+		}
 	}
 </style>

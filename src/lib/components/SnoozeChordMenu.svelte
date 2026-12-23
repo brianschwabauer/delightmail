@@ -217,4 +217,10 @@
 	.esc {
 		opacity: 0.7;
 	}
+	/* No keyboard, no key names. */
+	@media (hover: none) {
+		kbd {
+			display: none;
+		}
+	}
 </style>

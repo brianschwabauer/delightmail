@@ -6,7 +6,6 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import FolderRail from '#lib/components/FolderRail.svelte';
 	import StatusBar from '#lib/components/StatusBar.svelte';
-	import PasskeyPrompt from '#lib/components/PasskeyPrompt.svelte';
 	import KeyboardHelp from '#lib/components/KeyboardHelp.svelte';
 	import ChordHint from '#lib/components/ChordHint.svelte';
 	import CommandPalette from '#lib/components/CommandPalette.svelte';
@@ -239,15 +238,21 @@
 		} catch {
 			/* storage blocked — nothing to remember it with; skip */
 		}
-		// Failed sends were silent: the outbox flipped send_status to 'failed'
-		// and broadcast it, but nothing listened. Losing a send silently is the
-		// one thing a mail client must never do.
+		// Losing a send silently is the one thing a mail client must never do: say
+		// so when one is stuck, and where it is.
 		const offSend = mailboxes.all.map((mb) =>
 			mb.ws.on('send:status', (msg) => {
 				const e = msg as unknown as { status?: string | number; error?: string };
-				if (e.status === 'failed') {
-					toast(`Send failed${e.error ? `: ${e.error}` : ''} — the message stays in your outbox.`);
-				}
+				if (e.status !== 'failed' && e.status !== 'retrying') return;
+				toast(
+					e.status === 'failed'
+						? `Your message wasn’t sent. ${e.error ?? ''}`
+						: 'Your message hasn’t gone out yet. Trying again.',
+					{
+						duration: 15_000,
+						action: { label: 'Open Outbox', onclick: () => void goto('/mail/outbox') },
+					},
+				);
 			}),
 		);
 		// Keep recent mail on the device so opening it is a local read — team mail too.
@@ -371,7 +376,6 @@
 	<Icon name="pencil" size={22} />
 </button>
 <StatusBar {auth} {ws} />
-<PasskeyPrompt {auth} />
 <ChordHint {kb} />
 <KeyboardHelp {kb} open={helpOpen} onClose={() => (helpOpen = false)} />
 <CommandPalette bind:open={paletteOpen} />
@@ -380,6 +384,11 @@
 {/if}
 
 <style>
+	/* Toasts sit clear of what's fixed at the bottom: the status bar, or on phones
+	   the compose button and the reader's action bar. */
+	:global(:root:has(.app > .content)) {
+		--toast-offset-bottom: 28px;
+	}
 	.app {
 		display: grid;
 		grid-template-columns: 220px minmax(0, 1fr);
@@ -403,6 +412,9 @@
 		display: none;
 	}
 	@media (max-width: 767px) {
+		:global(:root:has(.app > .content)) {
+			--toast-offset-bottom: calc(56px + var(--space-4) + env(safe-area-inset-bottom));
+		}
 		.app {
 			grid-template-columns: 1fr;
 			/* The status bar is hidden on mobile — reclaim its 28px. */
@@ -441,7 +453,7 @@
 			border-right: none;
 			box-shadow: var(--shadow-4, 0 8px 32px rgba(0, 0, 0, 0.35));
 			padding-top: calc(var(--space-2) + env(safe-area-inset-top));
-			padding-bottom: calc(var(--space-2) + env(safe-area-inset-bottom));
+			--rail-pad-bottom: calc(var(--space-2) + env(safe-area-inset-bottom));
 			padding-left: calc(var(--space-2) + env(safe-area-inset-left));
 			transform: translateX(-100%);
 			transition: transform 200ms var(--ease-out, ease);
